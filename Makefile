@@ -236,7 +236,7 @@ clean:
 	rm -f $(OBJECTS:%.o=%.d)
 	rm -f $(OBJECTS:%.o=%.lst)
 	rm -f $(BUILD_DIR)/$(TARGET).*
-	find $(BUILD_DIR) -type d -empty -delete 
+	@if [ -d $(BUILD_DIR) ]; then find $(BUILD_DIR) -type d -empty -delete; fi
 
 #######################################
 # dependencies
