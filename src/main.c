@@ -83,11 +83,13 @@ static const char *menu_labels[] = {
 #define GS_NOTIFY           (1 << 10)
 #define GS_LIVE_ENTER       (1 << 11)
 #define GS_LIVE_UNPACK      (1 << 12)
+#define GS_BOOTLOADER       (1 << 13)
 
 #define TMR0_1BIT_TICKS     ((FREQ_SYS / 2000) / 2)
-#define TMR0_GS_BASE_TICKS  (FREQ_SYS / 1000000 * 12) /* 12, 24, 48, 96, 192, 384 us (756 us total) */
-#define TMR0_GS_MIN_TICKS   (FREQ_SYS / 1000000 * 6)  /* 6 us minimum sub-slot */
+#define TMR0_GS_BASE_TICKS  (FREQ_SYS / 1000000 * 7)  /* 7, 14, 28, 56, 112, 112+112 us (441 us/dcol -> ~99 Hz) */
+#define TMR0_GS_MIN_TICKS   (FREQ_SYS / 1000000 * 4)  /* 4 us minimum sub-slot */
 #define TMR0_GS_SAG_K       (4)                       /* R_cathode_ballast / R_anode */
+#define GS_BCM_PASSES       (7)                       /* 6 planes with bit-5 split into two 112 us halves */
 
 typedef enum {
     SW_STOPPED,
@@ -108,8 +110,6 @@ static volatile uint8_t gs_live_mode = 0;
 static volatile int8_t gs_notify_status = 0;
 volatile int mode, is_play_sequentially = 1;
 static int clock_active = 0;
-
-__HIGH_CODE
 
 static void mode_setup_normal();
 static void enter_animation_mode();
@@ -373,6 +373,11 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		else if (st < 0)
 			cdc_tx_poll((uint8_t *)"G16A ERR\n", 9, 50);
 		return events ^ GS_NOTIFY;
+	}
+
+	if (events & GS_BOOTLOADER) {
+		jump_to_bootloader();
+		return events ^ GS_BOOTLOADER;
 	}
 
 	return 0;
@@ -1136,6 +1141,14 @@ void gs_notify_result(int ok)
 		tmos_set_event(common_taskid, GS_NOTIFY);
 }
 
+void gs_request_bootloader(void)
+{
+	if (common_taskid != INVALID_TASK_ID)
+		tmos_start_task(common_taskid, GS_BOOTLOADER, 30000 / 625);
+	else
+		jump_to_bootloader();
+}
+
 void handle_after_rx()
 {
     if (common_taskid == INVALID_TASK_ID)
@@ -1240,8 +1253,10 @@ __HIGH_CODE
 void TMR0_IRQHandler(void)
 {
 	static int i;
-	static uint8_t gs_dcol, gs_phase, was_gs, gs_off_sub;
+	static uint8_t gs_dcol, gs_pass, was_gs, gs_off_sub;
 	static uint32_t gs_off_ticks;
+	static const uint8_t gs_pass_plane[GS_BCM_PASSES] = { 5, 0, 2, 4, 1, 5, 3 };
+	static const uint8_t gs_pass_shift[GS_BCM_PASSES] = { 4, 0, 2, 4, 1, 4, 3 };
 	int state;
 
 	if (TMR0_GetITFlag(TMR0_3_IT_CYC_END)) {
@@ -1257,28 +1272,29 @@ void TMR0_IRQHandler(void)
 
 			leds_releaseall();
 
-			if (gs_dcol == 0 && gs_phase == 0)
+			if (gs_pass == 0 && gs_dcol == 0)
 				gs_vsync_latch();
 
 			uint8_t dcol = gs_dcol;
-			uint8_t phase = gs_phase;
+			uint8_t pass = gs_pass;
+			uint8_t plane = gs_pass_plane[pass];
 			int col = dcol << 1;
 			uint16_t out1, out2;
-			if (phase == 0) {
+			if (plane == 0) {
 				out1 = fb[col];
 				out2 = fb[col + 1];
 			} else {
-				out1 = fb_bcm[phase - 1][col];
-				out2 = fb_bcm[phase - 1][col + 1];
+				out1 = fb_bcm[plane - 1][col];
+				out2 = fb_bcm[plane - 1][col + 1];
 			}
-			uint32_t phase_ticks = TMR0_GS_BASE_TICKS << phase;
+			uint32_t phase_ticks = TMR0_GS_BASE_TICKS << gs_pass_shift[pass];
 
-			gs_phase = phase + 1;
-			if (gs_phase >= GS_BCM_PLANES) {
-				gs_phase = 0;
-				gs_dcol++;
-				if ((gs_dcol << 1) >= LED_COLS)
-					gs_dcol = 0;
+			gs_dcol++;
+			if ((gs_dcol << 1) >= LED_COLS) {
+				gs_dcol = 0;
+				gs_pass++;
+				if (gs_pass >= GS_BCM_PASSES)
+					gs_pass = 0;
 			}
 
 			if (out1 | out2) {
@@ -1302,7 +1318,7 @@ void TMR0_IRQHandler(void)
 			if (was_gs) {
 				was_gs = 0;
 				gs_dcol = 0;
-				gs_phase = 0;
+				gs_pass = 0;
 				gs_off_sub = 0;
 				TMR0_TimerInit(TMR0_1BIT_TICKS);
 			}

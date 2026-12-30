@@ -7,6 +7,8 @@
 
 #define GS_ANIM_MAGIC       "G16A"
 #define GS_LIVE_MAGIC       "G16F"
+#define GS_BOOT_MAGIC       "G16BOOT!"
+#define GS_BOOT_MAGIC_LEN   (8)
 #define GS_ANIM_VERSION     (1)
 #define GS_BCM_PLANES       (6)                           /* 6-bit linear BCM (0..63) */
 #define GS_FRAME_BYTES      (LED_COLS * LED_ROWS * 4 / 8) /* 242 bytes, 4bpp packed */
@@ -54,6 +56,9 @@ void gs_unpack_pixels_to_planes(const uint8_t *px,
 
 /* Implemented in main.c: unpacks directly into active or vsync shadow planes. */
 void gs_commit_packed_frame(const uint8_t *px);
+
+/* Implemented in main.c: schedules software jump to USB ISP bootloader. */
+void gs_request_bootloader(void);
 
 /* Playback from Data-Flash. */
 int gs_anim_load(void);

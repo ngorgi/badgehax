@@ -3,6 +3,8 @@
 #include "power.h"
 #include "button.h"
 #include "debug.h"
+#include "ISP583.h"
+#include "leddrv.h"
 
 /* The ROM looks at the BOOT pin (KEY2) only after a reset of the power-on kind, so
  * hold KEY2 while calling this. Same sequence as in HardFault_Handler(). */
@@ -10,6 +12,30 @@ __HIGH_CODE
 void reset_to_bootloader(void)
 {
 	PFIC_DisableAllIRQ();
+	FLASH_ROM_SW_RESET();
+	sys_safe_access_enable();
+	R16_INT32K_TUNE = 0xFFFF;
+	sys_safe_access_enable();
+	R8_RST_WDOG_CTRL |= RB_SOFTWARE_RESET;
+	sys_safe_access_disable();
+	while (1);
+}
+
+/* Software-triggered entry into the CH582 factory USB ISP bootloader without
+ * holding KEY2: erase Code-Flash block 0 so the ROM bootloader sees no valid
+ * app vector on reset and stays in USB ISP mode (4348:55e0). Must run in RAM. */
+__HIGH_CODE
+void jump_to_bootloader(void)
+{
+	PFIC_DisableAllIRQ();
+	leds_releaseall();
+#ifdef __riscv
+	R16_PIN_ANALOG_IE &= ~(RB_PIN_USB_IE | RB_PIN_USB_DP_PU);
+	R8_UDEV_CTRL = 0;
+	R8_USB_CTRL = 0;
+#endif
+	FLASH_EEPROM_CMD(CMD_FLASH_ROM_LOCK, 0, NULL, 0);
+	FLASH_ROM_ERASE(0, EEPROM_BLOCK_SIZE);
 	FLASH_ROM_SW_RESET();
 	sys_safe_access_enable();
 	R16_INT32K_TUNE = 0xFFFF;

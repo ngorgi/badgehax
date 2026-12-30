@@ -12,6 +12,7 @@ static inline void reset_jump()
 }
 
 void reset_to_bootloader(void);
+void jump_to_bootloader(void);
 void power_init();
 void poweroff(bool again); // again: it was off and did not start
 uint8_t reset_reason(void);

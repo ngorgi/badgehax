@@ -4,6 +4,10 @@
 
 #define EEPROM_MAX_SIZE (0x8000)
 #define EEPROM_PAGE_SIZE (256)
+#define EEPROM_BLOCK_SIZE (4096)
+#define CMD_FLASH_ROM_LOCK (0x08)
+#define FLASH_EEPROM_CMD(cmd, addr, buf, len) (0)
+#define FLASH_ROM_ERASE(addr, len) (0)
 int flash_read(uint32_t at, void *to, uint32_t len);
 int flash_write(uint32_t at, const void *from, uint32_t len);
 int flash_erase(uint32_t at, uint32_t len);

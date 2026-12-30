@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Generate ALL 66 silky-smooth 58 FPS (17 ms/frame) looping 44x11 animations
-in BOTH brightness variants (132 GIFs total):
-  - 4-level {0, 1, 2, 3} (0, 85, 170, 255) -> tools/samples/
-  - 3-level {0, 1, 3}    (0, 85, 255)      -> tools/samples/levels_013/
+"""Generate ALL 66 silky-smooth 4-bit (16-level, 0..15) 44x11 looping animations
+into tools/samples/.
 
-Each GIF is saved with duration=17 and comment=b"BADGEMAGIC_DELAY_MS=17" so
-tools/send_gif.py automatically uses exact 17 ms (~58.8 FPS) timing without
-needing --fps 58 on the command line.
+Each GIF uses an exact 16-entry grayscale palette (0, 17, 34, ..., 255),
+60..130 frames (fitting inside G16A's 130-frame / 31,744-byte Data-Flash limit),
+and embeds comment=b"BADGEMAGIC_DELAY_MS=<ms>" so tools/send_gif.py picks up
+exact timing automatically.
 
 Usage:
-    python3 tools/samples/generate_all.py
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/samples/generate_all.py
 """
 
 from __future__ import annotations
@@ -22,14 +21,18 @@ from pathlib import Path
 from PIL import Image
 
 SAMPLES_DIR = Path(__file__).resolve().parent
-DIR_013 = SAMPLES_DIR / "levels_013"
 COLS, ROWS = 44, 11
-GRAY_LEVELS = (0, 85, 170, 255)
-PALETTE = [v for level in GRAY_LEVELS for v in (level, level, level)] + [0] * (256 - 4) * 3
-COMMENT_17 = b"BADGEMAGIC_DELAY_MS=17"
-MIN_FRAMES = 120
-MAX_FRAMES = 240
-TARGET_MS = 17
+LEVELS = 16
+GRAY_LEVELS = tuple(round(i * 255 / (LEVELS - 1)) for i in range(LEVELS))  # 0, 17, ..., 255
+PALETTE = [v for level in GRAY_LEVELS for v in (level, level, level)] + [0] * (256 - LEVELS) * 3
+MIN_FRAMES = 60
+MAX_FRAMES = 130
+MIN_DELAY_MS = 17
+MAX_DELAY_MS = 34
+MIN_DISTINCT_LEVELS = 12
+G16A_HDR_BYTES = 16
+G16A_FRAME_RECORD = 244
+G16A_FLASH_MAX = 0x7C00  # 31,744 bytes
 
 MODULES = (
     "generate_samples",
@@ -47,22 +50,31 @@ def _save_gif(
     name: str,
     grids: list[list[list[int]]],
     duration_ms: int,
-    allowed: tuple[int, ...],
-) -> int:
-    assert MIN_FRAMES <= len(grids) <= MAX_FRAMES, (
-        f"{name}: frame count {len(grids)} out of {MIN_FRAMES}..{MAX_FRAMES}"
+) -> tuple[int, int, int]:
+    n_frames = len(grids)
+    assert MIN_FRAMES <= n_frames <= MAX_FRAMES, (
+        f"{name}: frame count {n_frames} out of {MIN_FRAMES}..{MAX_FRAMES}"
     )
-    assert duration_ms == TARGET_MS, f"{name}: duration_ms={duration_ms} != {TARGET_MS}"
+    assert MIN_DELAY_MS <= duration_ms <= MAX_DELAY_MS, (
+        f"{name}: duration_ms={duration_ms} out of {MIN_DELAY_MS}..{MAX_DELAY_MS}"
+    )
+
+    flash_bytes = G16A_HDR_BYTES + n_frames * G16A_FRAME_RECORD
+    assert flash_bytes <= G16A_FLASH_MAX, (
+        f"{name}: G16A size {flash_bytes} exceeds {G16A_FLASH_MAX}"
+    )
 
     frames = []
-    used = set()
+    used: set[int] = set()
     for f, g in enumerate(grids):
         assert len(g) == ROWS, f"{name} frame {f}: bad rows {len(g)}"
-        flat = []
+        flat: list[int] = []
         for y, row in enumerate(g):
             assert len(row) == COLS, f"{name} frame {f} row {y}: bad cols {len(row)}"
             for x, v in enumerate(row):
-                assert v in allowed, f"{name} frame {f} ({x},{y}) = {v} not in {allowed}"
+                assert isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 15, (
+                    f"{name} frame {f} ({x},{y}) = {v!r} not int in 0..15"
+                )
                 flat.append(v)
                 used.add(v)
         img = Image.new("P", (COLS, ROWS))
@@ -70,7 +82,11 @@ def _save_gif(
         img.putdata(flat)
         frames.append(img)
 
-    assert used == set(allowed), f"{name}: used levels {sorted(used)} != {sorted(allowed)}"
+    assert 0 in used, f"{name}: missing level 0 (used={sorted(used)})"
+    assert 15 in used, f"{name}: missing level 15 (used={sorted(used)})"
+    assert len(used) >= MIN_DISTINCT_LEVELS, (
+        f"{name}: only {len(used)} distinct levels {sorted(used)} (< {MIN_DISTINCT_LEVELS})"
+    )
 
     out_path = out_dir / name
     frames[0].save(
@@ -84,46 +100,34 @@ def _save_gif(
         disposal=2,
         optimize=True,
     )
-    return out_path.stat().st_size
+    return len(used), flash_bytes, out_path.stat().st_size
 
 
-def _remap_2_to_1(grids: list[list[list[int]]]) -> list[list[list[int]]]:
-    return [[[1 if v == 2 else v for v in row] for row in g] for g in grids]
-
-
-def _run_module(mod_name: str) -> list[tuple[str, str, int, int, int]]:
+def _run_module(mod_name: str) -> list[tuple[str, str, int, int, int, int, int]]:
     sys.path.insert(0, str(SAMPLES_DIR))
     mod = importlib.import_module(mod_name)
     results = []
     for gen in mod.GENERATORS:
         name, grids, duration_ms = gen()
-        s4 = _save_gif(SAMPLES_DIR, name, grids, duration_ms, (0, 1, 2, 3))
-        if name == "brightness_test.gif" and mod_name == "generate_samples":
-            sys.path.insert(0, str(DIR_013))
-            g013 = importlib.import_module("generate_013")
-            n3, grids3, d3 = g013.make_brightness_test_013()
-            assert n3 == name
-            s3 = _save_gif(DIR_013, name, grids3, d3, (0, 1, 3))
-        else:
-            s3 = _save_gif(DIR_013, name, _remap_2_to_1(grids), duration_ms, (0, 1, 3))
-        results.append((mod_name, name, len(grids), s4, s3))
+        n_lvl, flash_b, gif_b = _save_gif(SAMPLES_DIR, name, grids, duration_ms)
+        results.append((mod_name, name, len(grids), duration_ms, n_lvl, flash_b, gif_b))
     return results
 
 
 def main() -> None:
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
-    DIR_013.mkdir(parents=True, exist_ok=True)
 
-    all_rows: list[tuple[str, str, int, int, int]] = []
+    all_rows: list[tuple[str, str, int, int, int, int, int]] = []
     with concurrent.futures.ProcessPoolExecutor() as pool:
         for chunk in pool.map(_run_module, MODULES):
             all_rows.extend(chunk)
 
-    print(f"Generated {len(all_rows)} animations x 2 variants = {len(all_rows) * 2} GIFs @ 17 ms (~58.8 FPS):")
-    print(f"{'Module':<17} {'Animation':<24} {'Frames':>6} {'4-lvl':>8} {'3-lvl':>8}")
-    print("-" * 68)
-    for mod_name, name, nframes, s4, s3 in all_rows:
-        print(f"{mod_name:<17} {name:<24} {nframes:>6d} {s4:>7d}B {s3:>7d}B")
+    print(f"{'Module':<18} {'GIF':<28} {'Frm':>3} {'ms':>3} {'Lvl':>5} {'G16A B':>7} {'GIF B':>7}")
+    print("-" * 78)
+    for mod_name, name, n_frm, ms, n_lvl, flash_b, gif_b in sorted(all_rows, key=lambda r: (r[0], r[1])):
+        print(f"{mod_name:<18} {name:<28} {n_frm:>3} {ms:>3} {n_lvl:>2}/16 {flash_b:>7} {gif_b:>7}")
+    print("-" * 78)
+    print(f"Generated {len(all_rows)} 4-bit GIFs in {SAMPLES_DIR}")
 
 
 if __name__ == "__main__":

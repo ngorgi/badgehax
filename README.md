@@ -1,416 +1,311 @@
-# badgemagic-firmware
+# badgemagic-firmware (4-Bit Grayscale & USB Streaming Fork)
 
-> **This is a fork for LED badges with the board `B1144C_260404`** (USB-C, two keys). KEY1 and all 44 columns work on it, and a new message shows up over Bluetooth at any time without a key press. Everything about that is in **[B1144C.md](B1144C.md)**. Below is the README of the [original project](https://github.com/fossasia/badgemagic-firmware).
+> [!CAUTION]
+> **This repository is 100% vibe-coded.**
+> Every single change in this fork — the 4-bit grayscale firmware, the BCM/anti-flicker LED driver, the USB CDC-ACM fixes, the custom serial protocols (`G16A`, `G16F`, `G16BOOT!`), the Python uploader, the webcam GUI streamer, the hands-free flasher, the simulator tests, and all 66 sample animations — was generated entirely by AI. **I have not written any of the code myself.**
+>
+> Review before flashing, expect rough edges, and **use entirely at your own risk**.
 
-Hardware details and information to build an open firmware for Bluetooth LED badges, compatible with [Badge Magic app](https://github.com/fossasia/badgemagic-app)
+> [!NOTE]
+> This is a fork of [fabi160704/badgemagic-firmware](https://github.com/fabi160704/badgemagic-firmware) (branch `b1144c`, documented in [B1144C.md](B1144C.md)), which itself forks [fossasia/badgemagic-firmware](https://github.com/fossasia/badgemagic-firmware). See [CH582.md](CH582.md) and [BadgeBLE.md](BadgeBLE.md) for upstream hardware and BLE documentation.
+
+---
 
 ## Supported Hardware
 
-> **Warning: Flashing this firmware on an unsupported badge can brick it permanently.**
-> The OEM firmware is read-protected and cannot be dumped, so there is no recovery path once overwritten.
-> See [#59](https://github.com/fossasia/badgemagic-firmware/issues/59) for a real example of this happening.
+> [!WARNING]
+> **Flashing this firmware onto an unsupported badge can brick it permanently.**
+> The OEM firmware is read-protected and cannot be dumped, so there is no recovery path once overwritten. See [fossasia/badgemagic-firmware#59](https://github.com/fossasia/badgemagic-firmware/issues/59) for a real example.
 
-This firmware targets **one specific badge variant**:
+This fork targets the **`B1144C_260404`** LED badge variant (USB-C, 2 keys):
 
-- **Chipset:** WCH CH582M (RISC-V)
-- **Display:** 11×44 LED matrix
-- **OEM BLE name often:** `LSLED`
-
-After flashing this firmware, the default BLE device name is **`LED Badge Magic`**.
+- **Chipset:** WCH **CH582M** (RISC-V)
+- **Display:** **11×44** charlieplexed red LED matrix
+- **Buttons:** 2 keys (`KEY_COUNT=2`)
+- **OEM BLE name often:** `LSLED` (changes to `LED Badge Magic` after flashing)
+- **USB IDs (running):** `0416:5020` (composite HID + CDC-ACM `/dev/ttyACM*`)
+- **USB IDs (WCH ISP bootloader):** `4348:55e0` or `1a86:55e0`
 
 ### Am I using the right badge?
 
-Many LED badges look identical on the outside and often ship with OEM firmware advertising the same BLE name (`LSLED`), but differ internally in chipset or LED grid size (e.g. 11×44 vs 11×55). **Identical appearance and OEM BLE name do not guarantee compatibility.**
+Many badges look identical outside and advertise `LSLED`, yet have different chips or LED counts (e.g. 11×55 instead of 11×44). Before flashing:
 
-To verify your badge before flashing:
+1. Open the badge and confirm the chip reads **CH582M**.
+2. Count the LED columns — there must be **44** (not 48, 55, or anything else).
+3. If you are unsure, **do not flash**.
 
-1. Open the badge and locate the chip marking on the PCB — it should read **CH582M**
-2. Count the LED columns — there should be **44** (not 48, 55 or any other number)
-3. If you are unsure, do **not** flash this firmware
+See [CH582.md](CH582.md) and [B1144C.md](B1144C.md) for board photos and pinout details.
 
-For hardware photos and further identification help, see [CH582.md](./CH582.md).
+---
 
-> **Note:** Compatibility with other badge variants (e.g. LeSun B1144 or other
-> Alibaba sourced clones) is not established. Pinout reverse engineering for those
-> boards is still in progress.
+## Quick Start: Flash Prebuilt Binary (No Toolchain Needed)
 
-## Installation
+If you have the supported `B1144C_260404` (`CH582M`, 11×44, 2-key USB-C) badge, you can flash the included prebuilt binary directly from a clone — **no compiler or SDK setup required**:
 
-Install [wchisp](https://github.com/ch32-rs/wchisp?tab=readme-ov-file#installing).
+```bash
+git clone https://github.com/ngorgi/badgehax.git
+cd badgehax
 
-Download prebuilt binaries from [release](https://github.com/fossasia/badgemagic-firmware/releases) or [the latest development builds](https://github.com/fossasia/badgemagic-firmware/tree/bin).
+# Install wchisp + Linux udev rule (one-time)
+sudo cp tools/50-led-badge.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+# Install Python deps (add numpy, python3-tk, and ffmpeg if you want --webcam)
+pip install pyserial Pillow
 
-Make the chip enter bootloader mode (ISP mode) by power cycling the chip while
-the boot pin is pulled down in one of two ways:
-
-- Disconnect the battery, press and hold KEY2 (the button near the USB port)
-  while plugging in the USB to enter the bootloader.
-- Alternatively, connect the USB, press and hold KEY2, then short and release
-  the C3 capacitor using metal tweezers or a wire.
-
-See [CH582.md](CH582.md) for a technical explanation on why both the above methods work.
-
-If the badge has successfully entered ISP mode, a single pixel roughly in the middle of the display will be lit. The badge will stay in ISP mode for approximately ten seconds before rebooting into normal mode.
-
-On Linux, you can also check `dmesg` if the chip has entered the ISP mode with idVendor=4348 and idProduct=55e0.
-
-Note: The photos shown below for option 2 show two different hardware revisions (Micro-USB and USB-C). C3 is in a different position on each board - Identify your revision before proceeding.
-
-![c3](assets/burn-badge.svg)
-
-With the badge in ISP mode, run:
-
-```sh
-wchisp config reset
-wchisp flash badgemagic-ch582.bin
+# Enter bootloader mode (first time only: hold KEY2 while plugging in USB,
+# or hold KEY2 and briefly short C3), then flash:
+tools/flash.py prebuilt/badgemagic-ch582.bin
 ```
 
-### Windows
-On Windows, you have the option to install and run [wchisp studio](https://www.wch-ic.com/downloads/WCHISPTool_Setup_exe.html) instead of the wchisp CLI tool.
-Connect the badge via USB and enter bootloader mode, per the instructions above.
+[prebuilt/badgemagic-ch582.bin](prebuilt/badgemagic-ch582.bin) is built for `KEY_COUNT=2` (`B1144C_260404`). Once flashed, future updates with `tools/flash.py` (or `tools/flash.sh`) enter bootloader mode automatically via `G16BOOT!` — no buttons required.
 
-The device will automatically appear in the UI.
+---
 
-Select the `badgemagic-ch582.bin` file and click 'Download'.
+## What This Fork Adds
 
-Where badgemagic-ch582.bin is the binary downloaded above, the .elf file also
-works.
+- **True 4-bit (16-level) grayscale** animations with gamma ~2.2 correction (`{0, 1, 2, 3, 4, 6, 8, 11, 15, 19, 24, 30, 37, 45, 54, 63}` → 6-bit linear Binary Code Modulation).
+- **Anti-flicker 7-pass interleaved split-MSB BCM** running out of `__HIGH_CODE` SRAM:
+  - `TMR0_GS_BASE_TICKS = 7 µs` (`441 µs`/double-column → **~99 Hz** full-frame refresh).
+  - The MSB (`bit 5`) plane is split into two `112 µs` halves interleaved across passes (`{5, 0, 2, 4, 1, 5, 3}`), giving bright pixels an effective **~200–300 Hz** pulse rate to eliminate global strobing on high-coverage frames.
+  - Constant-period load-compensated timing with **20 mA** anode drive and **5 mA** cathode ballast (`led_write2dcol_gs()`) to reduce charlieplex brightness droop.
+- **Tear-free vsync double-buffering** (`fb` + `fb_bcm[5][44]` + `fb_next_planes[6][44]`), latching new frames only at the start of a scan cycle.
+- **Interrupt-safe live streaming**: `USB_IRQHandler` queues incoming `G16F` frames for main-loop unpacking (`GS_LIVE_UNPACK`), and `TMR0_IRQn` has higher preemption priority (`0x00`) than `USB_IRQn`/`TMR3_IRQn` (`0x80`), preventing column-brightness flash glitches during frame updates.
+- **USB CDC-ACM fixes** and static descriptor buffer (no heap `realloc()` exhaustion).
+- **Hands-free bootloader jump (`G16BOOT!`)**: flash new firmware over USB without holding `KEY2` after the initial install.
+- **Interactive webcam-to-badge GUI streamer** (`--webcam` / [tools/webcam_gui.py](tools/webcam_gui.py)).
+- **66 rebuilt 4-bit sample GIF animations** in `tools/samples/` (all `44×11`, `120–128` frames, fitting inside Data-Flash).
 
-### Updating
+### Branches & Tags
 
-Once the open source firmware is installed, there is no further need to remove the battery or short-circuit C3 to enter ISP mode. Simply long-press KEY2 to enter ISP mode. Then, flash updated firmware with
+| Ref | Description |
+|---|---|
+| `4bit-grayscale` | Active branch: 4-bit (16-level) grayscale, ~99 Hz split-MSB BCM, `G16BOOT!` flashing, 66 4-bit sample GIFs. |
+| `4bit-v1` (tag) | Working 4-bit checkpoint before the ~99 Hz split-MSB BCM and `G16BOOT!` changes. |
+| `b1144c` | Working 2-bit (4-level) grayscale branch (`GM4A`/`GM4F`), based on upstream `fabi160704/badgemagic-firmware`. |
 
-```sh
-wchisp config reset
-wchisp flash badgemagic-ch582.bin
+---
+
+## Modes & Usage
+
+All grayscale and streaming features run over the badge's USB CDC-ACM serial port (`/dev/ttyACM*`, auto-detected via VID:PID `0416:5020`).
+
+### 1. Persistent 4-Bit Flash Animations (`G16A`)
+
+Convert any GIF or image to 4-bit (`0..15`), upload it to the badge's Data-Flash, and play it back automatically — **persists across power cycles**.
+
+```bash
+python3 tools/send_gif.py tools/samples/lightning.gif
+python3 tools/send_gif.py path/to/your.gif --fit cover --dither bayer --gamma 1.1
 ```
 
-## Usage
+- **Capacity:** up to **130 frames** (`31,744` bytes in `0x0000..0x7BFF`, strictly below `offlog`/`highscore`/`badge_cfg`).
+- **Frame rate:** up to **~58 FPS** (`17 ms/frame` minimum). GIFs generated in this repo embed `BADGEMAGIC_DELAY_MS=<ms>` in the GIF comment so `send_gif.py` picks up exact timing automatically.
+- **Commit safety:** flash header magic bytes at offset `0` are only written after the entire upload finishes, and the badge replies `G16A OK` or `G16A ERR`.
 
-For usual usages, please refer to [badgemagic-app](https://github.com/fossasia/badgemagic-app) and [led-name-badge-ls32](https://github.com/fossasia/led-name-badge-ls32).
+#### `tools/send_gif.py` CLI Options
 
-### Transferring Bitmap
-
-#### over BLE
-
-See [BadgeBLE.md](BadgeBLE.md).
-
-#### over USB HID
-
-From the device perspective, the data format is just the same as [the BLE Data
-Format](BadgeBLE.md#data-format). The only difference is the data width. It's 64 bytes, while BLE, is only 16.
-
-Located at Interface 0x00 and Endpoint 0x01. Interface Number and Enpoint Address might not be always fixed, any app using this should check them before using. 
-
-For more detail about USB HID, please refer to [USB HID Device Class
-Definition](https://www.usb.org/hid).
-
-#### over USB CDC ACM
-
-Similar to USB HID, but more convenient. From the host's perspective, it appears as a serial device, which can be interacted directly without the additional library. e.g. A `bitmap.bin` file with a format just like [the BLE Data Format](BadgeBLE.md#data-format) can be transferred to the badge by:
-
-```sh
-stty -F /dev/ttyACM0 raw && cat bitmap.bin > /dev/ttyACM0
-```
-
-For more detail about USB CDC ACM, see [Class definitions for Communication Devices 1.2](https://www.usb.org/document-library/class-definitions-communication-devices-12).
-
-### Read firmware version from the badge
-
-#### over BLE
-
-This firmware was implemented following [the BLE Device
-Information](https://www.bluetooth.com/specifications/specs/device-information-service-1-1/)
-standard. Any device with BLE-capable can easily get the version by reading the
-value of the Firmware Revision String Characteristic (0x2A26) in the Device
-Information Profile (0x18A).
-
-#### over USB
-
-The version can be read from USB by reading the [USB Serial Number
-String](https://www.usb.org/document-library/usb-20-specification).
-
-#### from the screen
-
-While the badge is in charging state, it display a animation followed by a
-version repeatedly.
-
-![Badge Magic LED charging animation](assets/charging-animation.gif)
-
-## Development
-
-### Tools
-
-- [GNU make](https://www.gnu.org/software/make/)
-- ~[MounRiver Toolchain (removed)](http://file-oss.mounriver.com/tools/MRS_Toolchain_Linux_x64_V1.91.tar.xz)~ 
-- [MounRiver Toolchain (community mirror)](https://github.com/ch32-riscv-ug/MounRiver_Studio_Community_miror/releases), specifically:
-  - [MRS_Toolchain_Linux_x64_V1.92.tar.xz](https://github.com/ch32-riscv-ug/MounRiver_Studio_Community_miror/releases/download/1.92-toolchain/MRS_Toolchain_Linux_x64_V1.92.tar.xz)
-- [wchisp](https://github.com/ch32-rs/wchisp)
-
-### Build
-
-Set the toolchain location, e.g.:
-
-```sh
-export PREFIX=../MRS_Toolchain_Linux_x64_V1.92/RISC-V_Embedded_GCC/bin/riscv-none-embed-
-```
-
-Simply run `make` to build the firmware for the second generation version (previously known as the USB-C version), with the output directed to the `build/` directory. To build for the Micro USB version of the badge and specify a custom output directory:
-
-```sh
-BUILD_DIR=custom-dir HARDWARE_REV1=1 make
-```
-
-To build for the third generation hardware, simply replace `HARDWARE_REV1=1` with `HARDWARE_REV3=1`.
-
-> [!NOTE]
->
-> Switching `HARDWARE_REV*` will require a clean build to make sure the new build
-> does not contain the previous build blob. To rebuild:
->
-> ```sh
-> make clean all
-> ```
-
-To flash the firmware, enter the bootloader, then run:
-
-```sh
-BUILD_DIR=custom-dir-if-needed make isp
-```
-## Building and flashing per hardware variant
-
-This firmware supports two independent build choices — you need to know both
-before building or downloading:
-
-1. **Board revision** — controlled by `HARDWARE_REV1` / `HARDWARE_REV3`
-   (see the [Build](#build) section above for what each targets).
-2. **Button count** — controlled by the new `KEY_COUNT` flag: `KEY_COUNT=4`
-   (default) or `KEY_COUNT=2`.
-
-If you're not sure which board revision or button count your badge has, see
-[CH582.md](./CH582.md) for identification help before flashing.
-
-### Building from source
-
-Set the toolchain location first, as described in [Build](#build):
-
-```sh
-export PREFIX=../MRS_Toolchain_Linux_x64_V1.92/RISC-V_Embedded_GCC/bin/riscv-none-embed-
-```
-
-**4-key badge, second-gen hardware (default):**
-```sh
-make
-```
-
-**4-key badge, Micro USB (first-gen) hardware:**
-```sh
-BUILD_DIR=custom-dir HARDWARE_REV1=1 make
-```
-
-**2-key badge, second-gen hardware:**
-```sh
-BUILD_DIR=custom-dir KEY_COUNT=2 make
-```
-
-**2-key badge, Micro USB (first-gen) hardware:**
-```sh
-BUILD_DIR=custom-dir HARDWARE_REV1=1 KEY_COUNT=2 make
-```
-
-> [!NOTE]
-> Switching `KEY_COUNT`, like switching `HARDWARE_REV*`, requires a clean
-> build so the new build doesn't contain the previous build's blob:
-> ```sh
-> make clean all
-> ```
-> This only matters if you're reusing the same `BUILD_DIR` for different
-> variants. Building each variant into its own `BUILD_DIR` avoids the need
-> for `make clean` between builds.
-
-To flash directly after building, enter the bootloader (see
-[Installation](#installation) above), then:
-
-```sh
-BUILD_DIR=custom-dir-if-needed make isp
-```
-
-### Flashing a pre-built release binary
-
-Download the binary matching your hardware from
-[releases](https://github.com/fossasia/badgemagic-firmware/releases):
-
-- `badgemagic-4key-<rev>.bin` — 4-key badges
-- `badgemagic-2key-<rev>.bin` — 2-key badges
-
-Where `<rev>` matches your board revision, per [CH582.md](./CH582.md).
-
-Then, same as any firmware update:
-
-```sh
-wchisp config reset
-wchisp flash badgemagic-<variant>.bin
-```
-
-Long-press KEY2 to enter ISP mode first if the badge isn't already there.
-Flashing the wrong `KEY_COUNT` variant won't damage the badge, but menu
-navigation will be incomplete or stuck, since some button handlers expect
-hardware that isn't present — reflash the correct variant to fix it.
-
-### Debugging
-
-#### Logging over UART
-
-Currently, only the UART1 with baudrate=921600 is used for debugging. To
-enable the log from UART, set the DEBUG=1 when building the project.
-
-Any USB to UART dongle will work. Use your favorite terminal emulator to see the
-log, e.g.:
-
-```sh
-picocom -b921600 /dev/ttyUSB0 --imap lfcrlf
-```
-
-The [badgemagic-hardware](https://github.com/fossasia/badgemagic-hardware) have
-this UART wired over USB-C. So it can be used without opening the case, but
-required an [aditional hardware](https://oshwhub.com/mangogeek/typec) to split
-the serial lines from USB-C.
-
-#### Logging over USB CDC-ACM
-
-This is convenient as it doesn't require additional hardware, but it may not be
-useful for early logging when the USB is not yet initialized, and the user cannot open
-the serial port quickly enough.
-
-Use `cdc_tx_poll()` to log to this serial channel.
-
-#### On-chip Debugging
-
-This is a mystery.
-
-### Add a new BLE Profile
-
-To create a new custom data exchange channel, add a new BLE profile to the firmware
-by duplicating `/src/ble/profile/legacy.c` and reconfig it. Rename
-`xxx_registerService()` function. Call this function after `peripheral_init()` to
-register your new profile.
-
-For more detail of how to config a gatt service, see [BLE GATT](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host/generic-attribute-profile--gatt-.html).
-
-### Add a new USB Composite Device
-
-To add a new custom USB Composite Device (e.g., keyboard, mouse, speaker, etc.), duplicate `src/usb/composite/hiddev.c`. Rename and configure the file according to the Device Class you intend to implement, then call your device's `xxx_init()` function in `usb_start()` to initialize it. Each device class has specific specifications, so be sure to refer to them when implementing your new device.
-
-## Hardware Information
-
-BadgeMagic target hardware features a custom 11x44 LED matrix display, 
-Bluetooth LE and low power consumption.
-
-### Chipset
-
-The design relies on a single MCU. 
-MCU type has changed depending on manufacturer batches.
-
-* ARM M0 variant based on [MM32L062PF](http://www.mindmotion.com.cn/en/download.aspx?cid=2564)
-* ARM M0 variant based on [MM32W062](http://www.mindmotion.com.cn/en/download.aspx?cid=2564)
-* RISC-V variant based on [CH582M](https://www.wch.cn/products/CH583.html)
-
-See specific pages regarding each version of the hardware below
-
-### Display
-
-The custom 11x44 LED dot matrix displays using persistence of vision.
-
-Bitmaps are drawn using 24 pins in [charlieplexing](https://en.wikipedia.org/wiki/Charlieplexing) technique.
-
-<img src="/assets/CharlieplexedArray4.png" alt="charlieplexing Original at https://en.wikipedia.org/wiki/Charlieplexing#/media/File:CharlieplexedArray4.png" style="height: width:700px;"/>
-
-## Firmware
-
-Manufacturer firmware is closed source. Creating an open source compatible firmware is the goal of this project.
-
-### Functionalities
-
-The badge stores bitmaps with preconfigured animation sequences.
-It uses 8 memory banks that can be used alternatively.
-
-The 2 buttons configuration:
-
-* Top button
-    * Switches device on or off (long press)
-    * Changes to Bluetooth upload mode (short press when on)
-* Bottom button
-    * Switches to badge display instead of charging screen when plugged with USB
-    * Switches memory bank when displayed
-    * Changes brightness level (long press)
-
-## New: Full menu firmware now available for 2-key badges
-
-Previously, 2-key badges could only run the simple button scheme described
-above (power on/off, Bluetooth upload, brightness, bank switch). This release
-brings the full menu-driven firmware — until now only available on 4-key
-badges to 2-key hardware as well.
-
-### What's new for 2-key badge owners
-
-- **Menu system** — scroll and select between Animation, Bluetooth Pairing,
-  Clock, Snake, and Off, instead of the old fixed on/off behaviour
-- **Clock mode with Stopwatch** — a full clock submenu (Time / Stopwatch),
-  previously exclusive to 4-key hardware.
-- **Snake** — the game uses relative turning (turn left / turn right)
-  rather than absolute directions, so it works identically on 2-key
-  hardware with no loss of functionality.
-- Everything else the 2-key firmware already had — animations, BLE pairing
-  toggle, USB HID/CDC control
-
-Every menu feature from the 4-key firmware is now fully available on 2-key
-hardware. Nothing is missing in this release.
-
-### How the buttons work differently
-
-The 4-key firmware uses two extra auxiliary buttons (KEY3/KEY4) for menu
-selection and returning to the menu. 2-key hardware doesn't have those
-buttons, so those actions are remapped onto **long-presses** of the two
-buttons you already have:
-
-| Action | 4-key badges | 2-key badges |
+| Flag | Default | Description |
 |---|---|---|
-| Scroll menu / clock submenu | KEY1/KEY2 short-press | KEY1/KEY2 short-press (unchanged) |
-| Select menu item / enter clock submenu item | KEY3 short-press, or KEY1 long-press | KEY1 long-press |
-| Return to menu (from Animation/BLE mode) | KEY4 short-press | KEY2 long-press |
-| Return to menu / back (from Clock submenu) | KEY4 short-press | KEY2 long-press |
-| Stopwatch start/stop, reset | KEY1 / KEY2 short-press | KEY1 / KEY2 short-press (unchanged) |
-| Snake | KEY3/KEY4 for movement | Not available |
+| `gif` | — | Input GIF or image file. |
+| `--webcam` | off | Launch the interactive webcam GUI streamer (`G16F`). |
+| `--camera PATH` | `/dev/video0` | V4L2 camera device for `--webcam`. |
+| `--port PORT` | auto (`0416:5020`) | Explicit CDC serial port (e.g. `/dev/ttyACM0`). |
+| `--stream` | off | Stream frames live to RAM (`G16F`) instead of writing flash. |
+| `--loops N` | `0` (infinite) | Number of loops in `--stream` mode (`0` = until `Ctrl+C`). |
+| `--fit {contain,cover,stretch}` | `contain` | Resize strategy when input is not `44×11`. |
+| `--gamma FLOAT` | `1.0` | Gamma adjustment applied before quantization. |
+| `--dither {none,bayer,floyd,atkinson}` | `none` (`bayer` for webcam) | Quantization dithering algorithm. |
+| `--invert` | off | Invert brightness levels. |
+| `--fps FPS` / `--delay-ms MS` | from GIF | Override playback speed (min `17 ms` / max `~58 FPS`). |
+| `--max-frames N` | `130` (flash) / unlimited (stream) | Cap number of converted frames. |
+| `--preview` | off | Print shaded ASCII/terminal preview and exit without sending. |
+| `--preview-frames N` | `6` | Number of frames shown with `--preview`. |
+| `--save-bin FILE` | — | Save packed `G16A` binary to disk. |
+| `--no-wait-ack` | off | Do not wait for `G16A OK` / `G16A ERR` after upload. |
 
-Menu scrolling, the clock submenu, and the stopwatch behave exactly the same
-either way — the only change is that KEY1 long-press and KEY2 long-press now
-do the job KEY3 and KEY4 used to do.
+---
 
-### Upload Protocol
+### 2. Live USB RAM Streaming (`G16F`)
 
-Here is some documentation on the [BLE package format](BadgeBLE.md). There still are some unclear parts, but it seems to work.
+Stream animations straight to SRAM with **zero flash wear**, **no 130-frame limit**, and tear-free vsync updates at up to **~58 FPS**:
 
-See original [led-name-badge-ls32](https://github.com/fossasia/led-name-badge-ls32) for USB update protocol reverse engineering
+```bash
+# Loop forever until Ctrl+C
+python3 tools/send_gif.py tools/samples/spiral_galaxy.gif --stream
 
-See [Badge Magic app](https://github.com/fossasia/badgemagic-app) for Bluetooth update protocol
-
-#### Bluetooth Stack
-
+# Play exactly 3 loops
+python3 tools/send_gif.py path/to/long_animation.gif --stream --loops 3
 ```
-Address 38:3B:26:CC:03:C1
-Name LSLED
-Class 0x0
-Appearance 0x0
-Device UUID 0000fee0-0000-1000-8000-00805f9b34fb
-or 0000fee1-0000-1000-8000-00805f9b34fb
+
+Because frames are unpacked in the main loop and latched at vsync, live updates won't tear or flash dim columns. Stopping the stream simply freezes the last frame cleanly on the display.
+
+---
+
+### 3. Interactive Webcam-to-Badge GUI (`--webcam`)
+
+Capture live V4L2 video via `ffmpeg`, crop any region interactively, tune image processing in real time, preview the exact `44×11` red LED output, and stream `G16F` frames live to the badge:
+
+```bash
+python3 tools/send_gif.py --webcam
+python3 tools/send_gif.py --webcam --camera /dev/video2
+# or launch directly:
+python3 tools/webcam_gui.py
 ```
 
-## Variant Specific Instructions
+#### GUI Controls
 
-Currently, only the RISC-V version is targeted as it seems the only one produced at the moment.
+- **Live Webcam Canvas:** drag inside the box to move, drag corners to resize, or drag outside to draw a new bounding box.
+- **Bounding Box:** `Lock 4:1 Aspect (44×11)`, `Center 4:1 Box`, `Full Frame`.
+- **Live 44×11 LED Matrix Preview:** displays the exact quantized brightness levels sent to the badge.
+- **Streaming:** `Stream to Badge` toggle, live status/FPS readout, `Reconnect USB`, and **`Snapshot → Flash`** (uploads the current frame persistently to flash).
+- **Dithering:** `None`, `Bayer 4×4`, `Floyd-Steinberg`, `Atkinson`.
+- **Brightness Levels:** `16-lvl` (full 4-bit), `4-lvl`, `3-lvl`.
+- **Image Adjustments:** `Brightness` (`-1.0..1.0`), `Contrast` (`0.2..3.0`), `Gamma` (`0.3..3.0`), `Edge Boost` (`0.0..2.0`), `Target FPS` (`5..58`).
+- **Toggles & Utility:** `Mirror`, `Auto-Level`, `Invert`, and `Reset Controls`.
 
-### RISC-V CH582 Instructions 
+---
 
-Please go to [CH582 Badge Instructions and Reverse Engineering](CH582.md)
+### 4. Sample Animation Library (66 Built-in 4-Bit GIFs)
 
+`tools/samples/` contains **66** custom-generated, seamless-looping 4-bit (`44×11`, `120–128` frames, `17–28 ms/frame`) animations covering `15–16/16` brightness levels — every single one fits inside `G16A` flash:
 
+- **Calibration & Classics:** `brightness_test.gif`, `matrix_rain.gif`, `fire.gif`, `plasma.gif`, `heartbeat.gif`, `comet.gif`
+- **Weather & Nature:** `aurora.gif`, `lightning.gif`, `rain_ripples.gif`, `ocean_waves.gif`, `snowfall.gif`, `waterfall.gif`, `northern_wind.gif`, `candle_flame.gif`, `camp_fireflies.gif`, `jellyfish.gif`, `swimming_koi.gif`, `tornado.gif`
+- **Space & Physics:** `starfield.gif`, `warp_hyperspace.gif`, `black_hole.gif`, `solar_eclipse.gif`, `spiral_galaxy.gif`, `bouncing_balls.gif`, `newton_cradle.gif`, `pendulum_wave.gif`, `sand_hourglass.gif`, `lava_lamp.gif`, `bubble_stream.gif`
+- **Math & Shaders:** `mandelbrot_zoom.gif`, `reaction_diffusion.gif`, `voronoi_cells.gif`, `fourier_epicycles.gif`, `rotating_cube.gif`, `metaball_bridge.gif`, `lissajous_scope.gif`, `kaleidoscope.gif`, `ripple_interference.gif`, `sine_ribbons.gif`, `dna_helix.gif`, `tunnel.gif`
+- **Retro Games & Sci-Fi:** `space_invaders.gif`, `pacman_chase.gif`, `pong_rally.gif`, `breakout.gif`, `missile_command.gif`, `ufo_abduction.gif`, `portal_jump.gif`, `cyber_city.gif`, `laser_grid.gif`, `knight_rider.gif`, `glitch_signal.gif`, `game_of_life.gif`
+- **Scenes & UI:** `fireworks.gif`, `equalizer.gif`, `piano_visualizer.gif`, `radar_sweep.gif`, `train_tunnel.gif`, `cat_walk.gif`, `breathing_eyes.gif`, `domino_wave.gif`, `loading_orbit.gif`, `lighthouse_beam.gif`, `heartbeat_dual.gif`, `constellation.gif`, `boids_flock.gif`
+
+To try any sample or preview it in the terminal:
+
+```bash
+python3 tools/send_gif.py tools/samples/fireworks.gif --preview --preview-frames 3
+python3 tools/send_gif.py tools/samples/aurora.gif
+python3 tools/send_gif.py tools/samples/matrix_rain.gif --stream
+```
+
+To regenerate all 66 GIFs from source (`generate_samples.py` and `pack_a.py`–`pack_f.py`):
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tools/samples/generate_all.py
+```
+
+---
+
+### 5. Legacy Modes (BLE, 1-Bit USB, Menu, Clock & Games)
+
+Everything from upstream remains available:
+
+- **BLE & 1-bit USB uploads:** compatible with the [Badge Magic app](https://github.com/fossasia/badgemagic-app), [led-name-badge-ls32](https://github.com/fossasia/led-name-badge-ls32), `tools/badge.py`, and raw `wang` messages over USB HID or CDC (`/dev/ttyACM0`). Sending a legacy `wang` message cleanly switches the display back from 4-bit grayscale to 1-bit mode.
+- **On-badge menu:** hold **KEY2** (wait for menu; holding past ~2.2 s enters bootloader mode) to access `ANIMATION`, `BT-PAIRING`, `CLOCK MODE` (clock/stopwatch), `GAMES` (Snake, Flappy, Pong), `SECURITY` (BLE PIN), and `OFF`.
+- **Charging & version readout:** while charging, the badge displays the battery indicator and abbreviated firmware version tag. Version is also exposed via BLE Device Information (`0x180A`/`0x2A26`) and the USB serial string descriptor.
+
+---
+
+## USB Serial Protocol Reference
+
+All custom grayscale/control commands travel over the USB CDC-ACM bulk OUT endpoint (`0416:5020`).
+
+| Command | Magic | Size | Behavior |
+|---|---|---|---|
+| Persistent animation | `G16A` | `16 + N × 244` bytes (max `31,744 B`, `N <= 130`) | Streams to Data-Flash (`0x0000..0x7BFF`), atomically commits magic at offset `0`, replies `G16A OK\n` or `G16A ERR\n`. |
+| Live RAM frame | `G16F` | `4 + 242 = 246` bytes | Sent in ≤64 B chunks; queued out of `USB_IRQHandler`, unpacked in main loop, latched at vsync. No flash writes. |
+| Bootloader jump | `G16BOOT!` | `8` bytes (exact packet, when no `G16A` upload is active) | Schedules `jump_to_bootloader()` in 30 ms, disconnects USB, erases Code-Flash block 0 from RAM, and resets into WCH USB ISP (`4348:55e0`). |
+
+### `G16A` Binary Layout
+
+- **Header (`16` bytes, packed little-endian):**
+  - `magic[4]`: `"G16A"`
+  - `version` (`u8`): `1`
+  - `flags` (`u8`): `0`
+  - `frame_count` (`u16`): `1..130`
+  - `default_delay` (`u16`): fallback ms when a frame's delay is `0`
+  - `reserved` (`u16`): `0`
+  - `total_bytes` (`u32`): `16 + frame_count * 244`
+- **Frame record (`244` bytes):**
+  - `delay_ms` (`u16` LE, clamped to `17..10000`)
+  - `pixels[242]`: 11 rows × 22 bytes/row, **4bpp LSB-first nibble packing** (even `x` in low nibble `0x0F`, odd `x` in high nibble `0xF0`, values `0..15`).
+
+---
+
+## Prerequisites, Building & Testing
+
+### Tools & Dependencies
+
+- **RISC-V Toolchain:** [MRS_Toolchain_Linux_x64_V1.92](https://github.com/ch32-riscv-ug/MounRiver_Studio_Community_miror/releases/download/1.92-toolchain/MRS_Toolchain_Linux_x64_V1.92.tar.xz)
+- **Flasher:** [wchisp](https://github.com/ch32-rs/wchisp) (plus `sudo cp tools/50-led-badge.rules /etc/udev/rules.d/ && sudo udevadm control --reload` on Linux)
+- **Host Python tools:** Python 3, `pyserial`, `Pillow`
+- **Webcam GUI extras:** `numpy`, `tkinter`, and `ffmpeg` (V4L2 support)
+
+### Building the Firmware
+
+```bash
+export PREFIX=/path/to/MRS_Toolchain_Linux_x64_V1.92/RISC-V_Embedded_GCC/bin/riscv-none-embed-
+make clean && KEY_COUNT=2 make
+```
+
+Output binary: `build/badgemagic-ch582.bin`.
+
+Other upstream build flags (always run `make clean` when switching flags):
+
+- `KEY_COUNT=2` (for `B1144C_260404`) or `KEY_COUNT=4` (default)
+- `HARDWARE_REV1=1` (Micro-USB revision) or `HARDWARE_REV3=1` (rev 3)
+- `BUILD_DIR=custom-dir`
+
+### Running the Simulator Tests
+
+The repo includes a PC simulator (`simulator/`) with both a badge-heap build and a guarded-heap build (43 tests covering menus, power/off-log, button timing, `G16A`/`G16F` grayscale vsync/deferred-unpack, and `G16BOOT!`):
+
+```bash
+make -C simulator test
+```
+
+---
+
+## Flashing
+
+### First-Time Flash (or if running older firmware without `G16BOOT!`)
+
+Enter WCH ISP bootloader mode manually by **either**:
+
+1. Disconnecting the battery and holding **KEY2** while plugging in USB, **or**
+2. Plugging in USB, holding **KEY2**, and briefly shorting capacitor **C3** (see [CH582.md](CH582.md)).
+
+![Bootloader entry via C3](assets/burn-badge.svg)
+
+A single pixel near the center lights up when in ISP mode. Then run:
+
+```bash
+# Using the prebuilt binary from this repo (no build needed):
+tools/flash.py prebuilt/badgemagic-ch582.bin
+
+# Or using a binary you built from source:
+tools/flash.py build/badgemagic-ch582.bin
+```
+
+### Hands-Free Updating (with `G16BOOT!` firmware installed)
+
+Once this firmware is on the badge, **no buttons are required** — [tools/flash.py](tools/flash.py) (and [tools/flash.sh](tools/flash.sh)) automatically sends `G16BOOT!` over `/dev/ttyACM*`, waits for WCH ISP (`4348:55e0`), verifies `CH582`, resets config, and flashes:
+
+```bash
+# Automatic bootloader entry + flash (prebuilt or self-built)
+tools/flash.py prebuilt/badgemagic-ch582.bin
+tools/flash.py build/badgemagic-ch582.bin
+
+# Explicit serial port or skip G16BOOT!
+tools/flash.py --port /dev/ttyACM0 prebuilt/badgemagic-ch582.bin
+tools/flash.py --no-boot-cmd prebuilt/badgemagic-ch582.bin
+
+# Read chip info only (never sends G16BOOT! / never erases flash)
+tools/flash.py info
+```
+
+> [!NOTE]
+> `G16BOOT!` works by erasing Code-Flash block 0 from RAM before resetting so the CH582 ROM bootloader stays in USB ISP mode. If flashing is interrupted, the badge simply remains in ISP mode until flashed successfully.
+
+---
+
+## License & Credits
+
+- Licensed under the terms in [LICENSE.md](LICENSE.md).
+- Based on [fossasia/badgemagic-firmware](https://github.com/fossasia/badgemagic-firmware) and [fabi160704/badgemagic-firmware](https://github.com/fabi160704/badgemagic-firmware) (`B1144C.md`).
+- Everything added in this fork was **100% vibe-coded with AI** — again, I did not write any of it myself.

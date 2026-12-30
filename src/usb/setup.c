@@ -1,10 +1,12 @@
-#include <stdlib.h>
+#include <string.h>
 #include "../debug.h"
 #include "CH58x_common.h"
 
 #include "utils.h"
 
-uint8_t *cfg_desc;
+static uint8_t cfg_desc_buf[128];
+static uint8_t cfg_desc_len;
+uint8_t *cfg_desc = cfg_desc_buf;
 
 void (*if_handlers[4])(USB_SETUP_REQ *request);
 void (*ep_handlers[7])();
@@ -23,23 +25,17 @@ USB_CFG_DESCR cfg_static = {
 
 void cfg_desc_append(void *desc)
 {
-	uint8_t cfg_len = 0;
 	uint8_t len = ((uint8_t *)desc)[0];
-	if (cfg_desc) // attempting to add a non-Configuration Descriptor
-		cfg_len = ((USB_CFG_DESCR *)cfg_desc)->wTotalLength;
-	uint8_t newlen = cfg_len + len;
-
-	uint8_t *tmp = realloc(cfg_desc, newlen);
-	if (!tmp) {
-		printf("cfg_desc_append: out of memory\n");
+	if ((uint16_t)cfg_desc_len + len > sizeof(cfg_desc_buf)) {
+		printf("cfg_desc_append: descriptor buffer full\n");
 		return;
 	}
-	cfg_desc = tmp;
 
-	memcpy(cfg_desc + cfg_len, desc, len);
+	memcpy(cfg_desc_buf + cfg_desc_len, desc, len);
+	cfg_desc_len += len;
 
-	((USB_CFG_DESCR *)cfg_desc)->wTotalLength = newlen;
-	((USB_CFG_DESCR *)cfg_desc)->bNumInterfaces += ((uint8_t *)desc)[1] == 0x04;
+	((USB_CFG_DESCR *)cfg_desc_buf)->wTotalLength = cfg_desc_len;
+	((USB_CFG_DESCR *)cfg_desc_buf)->bNumInterfaces += ((uint8_t *)desc)[1] == 0x04;
 }
 
 int ep_cb_register(int ep_num, void (*cb)())
@@ -123,6 +119,7 @@ void hiddev_init();
 void cdc_acm_init();
 
 void usb_start() {
+	cfg_desc_len = 0;
 	cfg_desc_append(&cfg_static);
 
 	ctrl_init();

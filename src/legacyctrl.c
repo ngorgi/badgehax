@@ -143,6 +143,12 @@ int legacy_usb_rx(uint8_t *buf, uint16_t len)
 				buf[0], buf[1], buf[2], buf[3],
 				buf[4], buf[5], buf[6], buf[7]);
 
+	if (!gs_rx_is_active() && len == GS_BOOT_MAGIC_LEN &&
+	    memcmp(buf, GS_BOOT_MAGIC, GS_BOOT_MAGIC_LEN) == 0) {
+		gs_request_bootloader();
+		return 0;
+	}
+
 	int gs = gs_rx_feed(buf, len);
 	if (gs != 0) {
 		if (gs == 1) {

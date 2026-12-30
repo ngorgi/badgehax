@@ -465,6 +465,18 @@ static void bootloader(void)
 	check(seen.bootloader && !seen.old_jump, "holding KEY2 for 3 s leads to the bootloader");
 }
 
+static void usb_bootloader(void)
+{
+	uint8_t cmd[GS_BOOT_MAGIC_LEN];
+	memcpy(cmd, GS_BOOT_MAGIC, GS_BOOT_MAGIC_LEN);
+
+	start_with_message();
+	check(legacy_usb_rx(cmd, sizeof(cmd)) == 0, "G16BOOT! command accepted");
+	check(!seen.bootloader, "bootloader jump deferred out of USB ISR");
+	run(100);
+	check(seen.bootloader && !seen.old_jump, "G16BOOT! enters USB ISP bootloader");
+}
+
 /* The main loop is busy while a game shows its end screen, and the key is released and
  * pressed again meanwhile. Those are two presses of 1.9 s and not a long one. */
 static void busy_main_loop(void)
@@ -1050,11 +1062,11 @@ static void grayscale_vsync_and_live(void)
 	check(gs_vsync_pending == 1 && shows_gs(1),
 			"mid-scan TMR0 ticks do not tear active BCM planes");
 
-	// Run remaining ticks until dcol wraps back to 0 (22 dcols * 6 phases * up to 2 sub-ticks)
-	for (int t = 0; t < 264 && gs_vsync_pending; t++)
+	// Run remaining ticks until pass/dcol wraps back to 0 (22 dcols * 7 passes * up to 2 sub-ticks)
+	for (int t = 0; t < 320 && gs_vsync_pending; t++)
 		TMR0_IRQHandler();
 	check(gs_vsync_pending == 0 && shows_gs(0),
-			"wrapped 6-phase BCM scan latches pending frame cleanly");
+			"wrapped 7-pass split-MSB BCM scan latches pending frame cleanly");
 
 	// 3. Send a single 246-byte G16F live frame split into 64+64+64+54 byte chunks; flash untouched
 	uint8_t live1[GS_LIVE_PACKET_SIZE];
@@ -1115,6 +1127,7 @@ const struct test tests[] = {
 	{ "off_pins_without_key1", off_pins_without_key1 },
 	{ "start_on_charger", start_on_charger },
 	{ "bootloader", bootloader },
+	{ "usb_bootloader", usb_bootloader },
 	{ "busy_main_loop", busy_main_loop },
 	{ "watchdog", watchdog },
 	{ "two_parts", two_parts },

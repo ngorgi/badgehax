@@ -4,12 +4,6 @@
 
 static uint32_t g_pindrive_strong;
 
-typedef enum {
-	FLOATING,
-	LOW,
-	HIGH,
-} tristate_t;
-
 typedef struct pinbank {
 	volatile uint8_t *base;
 
@@ -31,22 +25,7 @@ static struct pinbanks {
 } g_PinBanks;
 
 
-static void gpio_pin_set(const pindesc_t *desc, tristate_t state)
-{
-	switch(state) {
-	case FLOATING:
-		desc->bank->dir_val &= ~desc->pin_mask;
-		break;
-	case HIGH:
-		desc->bank->dir_val |= desc->pin_mask;
-		desc->bank->out_val |= desc->pin_mask;
-		break;
-	default:
-		desc->bank->dir_val |= desc->pin_mask;
-		desc->bank->out_val &= ~desc->pin_mask;
-	}
-}
-
+__HIGH_CODE
 static void gpio_bank_tristate(pinbank_t *bank)
 {
 	volatile uint32_t *out = (volatile uint32_t *)(bank->base + GPIO_OUT);
@@ -67,6 +46,7 @@ static void gpio_bank_tristate(pinbank_t *bank)
 	*dir = (bank->dir_val & ~bankpins_mask);
 }
 
+__HIGH_CODE
 static void gpio_bank_apply(pinbank_t *bank)
 {
 	volatile uint32_t *out = (volatile uint32_t *)(bank->base + GPIO_OUT);
@@ -136,11 +116,15 @@ void led_init()
 	}
 }
 
+__HIGH_CODE
 void leds_releaseall() {
-	for (int i=0; i<LED_PINCOUNT; i++)
-		gpio_pin_set(led_pins + i, FLOATING);
+	volatile uint32_t *dirA = (volatile uint32_t *)(g_PinBanks.A.base + GPIO_DIR);
+	volatile uint32_t *dirB = (volatile uint32_t *)(g_PinBanks.B.base + GPIO_DIR);
+	*dirA &= ~g_PinBanks.A.bankpins_mask;
+	*dirB &= ~g_PinBanks.B.bankpins_mask;
+	g_PinBanks.A.dir_val &= ~g_PinBanks.A.bankpins_mask;
+	g_PinBanks.B.dir_val &= ~g_PinBanks.B.bankpins_mask;
 	g_pindrive_strong = 0x00000000;
-	GPIO_APPLY_ALL();
 }
 
 //applies the calculated output, direction, and drive-strength states to both banks
@@ -204,6 +188,7 @@ static void led_write2dcol_raw(int dcol, uint32_t val)
 	led_apply_bank_states(out_A, dir_A, out_B, dir_B);
 }
 
+__HIGH_CODE
 static uint32_t combine_cols(uint16_t col1_val, uint16_t col2_val)
 {
 	uint32_t dval = 0;
@@ -235,6 +220,7 @@ void led_write2dcol(int dcol, uint16_t col1_val, uint16_t col2_val)
 /* Grayscale column driver: always 20 mA on the single common anode and 5 mA
  * ballast on every active cathode (eliminates the on_count > 5 drive cliff).
  * Returns the number of lit LEDs in this double-column (0..22). */
+__HIGH_CODE
 int led_write2dcol_gs(int dcol, uint16_t col1_val, uint16_t col2_val)
 {
 	if (dcol == 0) {

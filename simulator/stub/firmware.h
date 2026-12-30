@@ -20,6 +20,7 @@ void fw_free(void *block);
 #define CHARGE_STT_PIN GPIO_Pin_0
 void reset_jump(void);
 void reset_to_bootloader(void);
+void jump_to_bootloader(void);
 void power_init(void);
 void poweroff(bool again);
 uint8_t reset_reason(void);
