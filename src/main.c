@@ -1123,6 +1123,15 @@ static void charging_dismiss_to_menu(void)
 	return_to_menu();
 }
 
+static void exit_charging_mode(void)
+{
+	if (mode != CHARGING)
+		return;
+	charging_stop();
+	stop_all_animation();
+	enter_animation_mode();
+}
+
 static void enter_charging_mode(void)
 {
 	if (mode == POWER_OFF || gs_live_mode || streaming_enabled || gs_rx_is_active())
@@ -1365,7 +1374,7 @@ int main()
 		mode = MENU;
 		disp_menu();
 	}
-	charging_init(enter_charging_mode);
+	charging_init(enter_charging_mode, exit_charging_mode);
 	while (1) {
 		TMOS_SystemProcess();
 		watchdog_feed();

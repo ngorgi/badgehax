@@ -18,6 +18,7 @@
 extern volatile uint8_t fb_grayscale;
 
 static void (*on_enter_cb)(void);
+static void (*on_exit_cb)(void);
 
 static uint8_t  active;
 static uint8_t  dismissed;
@@ -225,10 +226,14 @@ void charging_poll_tick(void)
 					on_enter_cb();
 			} else {
 				dismissed = 0;
+				if (active && on_exit_cb)
+					on_exit_cb();
 			}
 		}
 	} else {
 		debounce_cnt = 0;
+		if (!plugged && active && on_exit_cb)
+			on_exit_cb();
 	}
 }
 
@@ -247,9 +252,10 @@ void charging_anim_tick(void)
 	render_charging();
 }
 
-void charging_init(void (*on_enter)(void))
+void charging_init(void (*on_enter)(void), void (*on_exit)(void))
 {
 	on_enter_cb = on_enter;
+	on_exit_cb = on_exit;
 	active = 0;
 	dismissed = 0;
 	was_plugged = 0;

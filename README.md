@@ -73,7 +73,7 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 - **Hands-free bootloader jump (`G16BOOT!`)**: flash new firmware over USB without holding `KEY2` after the initial install.
 - **Interactive webcam & video-to-badge GUI streamer** (`--webcam` / `--video` via [tools/webcam_gui.py](tools/webcam_gui.py)).
 - **Multi-badge wireless effects (`ARC` on 2 Mbps `RF_PHY`, `KOI POND` on BLE, and experimental `OPTICAL` on 2 Mbps `RF_PHY`)** in the on-badge `GAMES` menu — standalone on battery with automatic peer discovery, **3-pixel bezel gap compensation** (`1.5 px` per badge edge), **spike-resistant RSSI autoranging** for `ARC` on fixed 2440 MHz `RF_PHY`, **distributed button-driven slot reordering** (Lamport-versioned BLE beacon negotiation), a **3-second `#id/N` order overlay** whenever a badge joins or moves, and a rough proof-of-concept **optical reverse-bias scanner/display** (`OPTICAL`, plus the USB `G16D` / [tools/decay_viz.py](tools/decay_viz.py) diagnostic — see caveats below; it isn't all that great).
-- **4-bit grayscale USB charging progress screen** with animated battery bar, shimmer wave, pulsing bolt, and live percentage readout — persists until a button is pressed (or an incoming USB upload/stream takes over).
+- **4-bit grayscale USB charging progress screen** with animated battery bar, shimmer wave, pulsing bolt, and live percentage readout — persists while connected and automatically exits back to normal playback when power is disconnected (~0.8 s debounce), or can be dismissed anytime with a button press (or an incoming USB upload/stream).
 - **`BT-PAIRING`-only Bluetooth security lockdown**: connectable BLE advertising is off by default and all GATT writes (`wang` messages and `NG` commands) are rejected outside the `BT-PAIRING` menu entry.
 - **66 rebuilt 4-bit sample GIF animations** in `tools/samples/` (all `44×11`, `120–128` frames, fitting inside Data-Flash).
 
@@ -227,7 +227,7 @@ Badges run standalone on battery, locking animation clocks strictly to the lowes
 
 Automatically appears when USB is connected or `CHARGE_STT` goes active (driven from `common_tasks` with zero extra TMOS tasks). Displays a 4-bit grayscale battery casing, 18-column sub-pixel progress bar with an animated charging shimmer wave (steady breathing glow when full), pulsing `3×6` lightning bolt while charging, and live percentage (`font3x5`).
 
-- **Persists until dismissed:** short-press **KEY1** or **KEY2** to return to normal playback; long-press **KEY2** to open the menu.
+- **Persists while connected:** automatically exits back to normal playback when power is disconnected (~0.8 s debounce), or short-press **KEY1** / **KEY2** to dismiss anytime; long-press **KEY2** to open the menu.
 - Any incoming USB upload or live stream (`G16A`, `G16F`, `wang`) dismisses the screen and takes over immediately.
 - Unplugging resets the dismissed flag so plugging back in later brings the screen up again.
 

@@ -1416,17 +1416,16 @@ static void charging_screen(void)
 	check(mode == CHARGING && fb_grayscale == 1 && charging_is_active() && gs_energy() > 0,
 			"charging screen activates when CHARGE_STT goes active");
 
-	// 2. Unplug while active -> charging screen persists until a button is pressed
-	board.charging = false;
-	run(2000);
+	// 2. Charging screen persists while power stays connected
+	run(3000);
 	check(mode == CHARGING && charging_is_active(),
-			"charging screen persists after unplug until a button is pressed");
+			"charging screen persists while power remains connected");
 
-	// Short-press KEY1 dismisses charging screen and restores normal 1-bit message
-	press(&key1, TAP);
-	run(1000);
+	// Unplugging automatically exits charging screen back to normal message after debounce
+	board.charging = false;
+	run(1600);
 	check(mode == NORMAL && fb_grayscale == 0 && !charging_is_active() && shows(1),
-			"button press dismisses charging screen and restores message");
+			"unplugging exits charging screen and restores message");
 
 	// 3. USB enumeration active (even without CHARGE_STT) -> enters charging screen
 	board.usb_connected = true;
