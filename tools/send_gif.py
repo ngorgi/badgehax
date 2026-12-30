@@ -25,16 +25,24 @@ LEVELS = 16
 MAX_LEVEL = LEVELS - 1               # 15
 MAGIC = b"G16A"
 LIVE_MAGIC = b"G16F"
+MAGIC_64 = b"G64A"
+LIVE_MAGIC_64 = b"G64F"
+LEVELS_64 = 64
+MAX_LEVEL_64 = LEVELS_64 - 1         # 63
 VERSION = 1
 HDR_FMT = "<4sBBHHHI"
 HDR_SIZE = struct.calcsize(HDR_FMT)  # 16
 FRAME_BYTES = COLS * ROWS * 4 // 8   # 242 (4bpp packed, 22 bytes/row)
 FRAME_RECORD = 2 + FRAME_BYTES       # 244
 LIVE_PACKET_SIZE = 4 + FRAME_BYTES   # 246
+FRAME_BYTES_64 = COLS * ROWS * 6 // 8  # 363 (6bpp packed, 4 pixels / 3 bytes)
+FRAME_RECORD_64 = 2 + FRAME_BYTES_64   # 365
+LIVE_PACKET_SIZE_64 = 4 + FRAME_BYTES_64  # 367
 MIN_DELAY_MS = 17                    # ~58.8 FPS
 MAX_DELAY_MS = 10000
 FLASH_MAX_BYTES = 0x7C00             # 31744, strictly below offlog @ 0x7C00
-MAX_FRAMES = (FLASH_MAX_BYTES - HDR_SIZE) // FRAME_RECORD  # 130
+MAX_FRAMES = (FLASH_MAX_BYTES - HDR_SIZE) // FRAME_RECORD        # 130
+MAX_FRAMES_64 = (FLASH_MAX_BYTES - HDR_SIZE) // FRAME_RECORD_64  # 86
 
 USB_VID = 0x0416
 USB_PID = 0x5020
@@ -77,8 +85,8 @@ def fit_image(img: Image.Image, mode: str) -> Image.Image:
     return canvas
 
 
-def quantize_16level(img: Image.Image, gamma: float, dither: str, invert: bool) -> list[int]:
-    """Quantize a 44x11 'L' image to row-major 4-bit levels in 0..15."""
+def quantize_levels(img: Image.Image, max_level: int, gamma: float, dither: str, invert: bool) -> list[int]:
+    """Quantize a 44x11 'L' image to row-major integer levels in 0..max_level."""
     raw = list(img.get_flattened_data() if hasattr(img, "get_flattened_data") else img.getdata())
     inv_gamma = 1.0 / gamma if gamma > 0 else 1.0
 
@@ -88,10 +96,10 @@ def quantize_16level(img: Image.Image, gamma: float, dither: str, invert: bool) 
         if invert:
             v = 1.0 - v
         v = max(0.0, min(1.0, v)) ** inv_gamma
-        vals.append(v * float(MAX_LEVEL))
+        vals.append(v * float(max_level))
 
     if dither == "none":
-        return [max(0, min(MAX_LEVEL, round(v))) for v in vals]
+        return [max(0, min(max_level, round(v))) for v in vals]
 
     if dither == "bayer":
         out = []
@@ -99,7 +107,7 @@ def quantize_16level(img: Image.Image, gamma: float, dither: str, invert: bool) 
             for x in range(COLS):
                 t = (BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5
                 q = round(vals[y * COLS + x] + t)
-                out.append(max(0, min(MAX_LEVEL, q)))
+                out.append(max(0, min(max_level, q)))
         return out
 
     # Atkinson (6/8 error spread) or Floyd-Steinberg error diffusion
@@ -109,7 +117,7 @@ def quantize_16level(img: Image.Image, gamma: float, dither: str, invert: bool) 
         for x in range(COLS):
             idx = y * COLS + x
             old = buf[idx]
-            new = max(0, min(MAX_LEVEL, round(old)))
+            new = max(0, min(max_level, round(old)))
             out[idx] = new
             if dither == "atkinson":
                 err = (old - new) * 0.125
@@ -138,6 +146,11 @@ def quantize_16level(img: Image.Image, gamma: float, dither: str, invert: bool) 
     return out
 
 
+def quantize_16level(img: Image.Image, gamma: float, dither: str, invert: bool) -> list[int]:
+    """Quantize a 44x11 'L' image to row-major 4-bit levels in 0..15."""
+    return quantize_levels(img, MAX_LEVEL, gamma, dither, invert)
+
+
 # Keep backwards-compatible alias
 quantize_4level = quantize_16level
 
@@ -154,10 +167,33 @@ def pack_pixels(levels: list[int]) -> bytes:
     return bytes(pixels)
 
 
+def pack_pixels_64(levels: list[int]) -> bytes:
+    """Pack 44x11 6-bit levels (0..63) into 363-byte row-major 6bpp (4 pixels per 3 bytes)."""
+    out = bytearray(FRAME_BYTES_64)
+    for i in range(0, COLS * ROWS, 4):
+        v = (
+            (levels[i] & 0x3F)
+            | ((levels[i + 1] & 0x3F) << 6)
+            | ((levels[i + 2] & 0x3F) << 12)
+            | ((levels[i + 3] & 0x3F) << 18)
+        )
+        j = (i // 4) * 3
+        out[j] = v & 0xFF
+        out[j + 1] = (v >> 8) & 0xFF
+        out[j + 2] = (v >> 16) & 0xFF
+    return bytes(out)
+
+
 def pack_frame(levels: list[int], delay_ms: int) -> bytes:
     """Pack 44x11 4-bit levels into 2-byte LE delay + 242-byte row-major 4bpp."""
     delay = max(MIN_DELAY_MS, min(MAX_DELAY_MS, int(delay_ms)))
     return struct.pack("<H", delay) + pack_pixels(levels)
+
+
+def pack_frame_64(levels: list[int], delay_ms: int) -> bytes:
+    """Pack 44x11 6-bit levels into 2-byte LE delay + 363-byte row-major 6bpp."""
+    delay = max(MIN_DELAY_MS, min(MAX_DELAY_MS, int(delay_ms)))
+    return struct.pack("<H", delay) + pack_pixels_64(levels)
 
 
 def pack_live_frame(levels: list[int]) -> bytes:
@@ -165,11 +201,26 @@ def pack_live_frame(levels: list[int]) -> bytes:
     return LIVE_MAGIC + pack_pixels(levels)
 
 
+def pack_live_frame_64(levels: list[int]) -> bytes:
+    """Pack 44x11 6-bit levels into a 367-byte RAM-only G64F live packet."""
+    return LIVE_MAGIC_64 + pack_pixels_64(levels)
+
+
+def detect_gif_is64(path: Path) -> bool:
+    """Return True if a GIF advertises BADGEMAGIC_LEVELS=64 in its comment."""
+    with Image.open(path) as im:
+        raw_comment = im.info.get("comment", b"")
+    comment = raw_comment.decode("utf-8", errors="ignore") if isinstance(raw_comment, (bytes, bytearray)) else str(raw_comment)
+    return re.search(r"BADGEMAGIC_LEVELS=64\b", comment) is not None
+
+
 def load_gif_frames(path: Path, args: argparse.Namespace) -> tuple[list[tuple[list[int], int]], int]:
     """Load, composite, resize, subsample, and quantize GIF frames."""
     im = Image.open(path)
     frames: list[tuple[list[int], int]] = []
     override_delay = None
+    is64 = getattr(args, "use_64", False)
+    max_lvl = MAX_LEVEL_64 if is64 else MAX_LEVEL
     if args.fps is not None:
         override_delay = max(MIN_DELAY_MS, min(MAX_DELAY_MS, round(1000.0 / args.fps)))
     elif args.delay_ms is not None:
@@ -186,7 +237,7 @@ def load_gif_frames(path: Path, args: argparse.Namespace) -> tuple[list[tuple[li
         bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
         comp = Image.alpha_composite(bg, rgba).convert("L")
         fitted = fit_image(comp, args.fit)
-        levels = quantize_16level(fitted, args.gamma, args.dither, args.invert)
+        levels = quantize_levels(fitted, max_lvl, args.gamma, args.dither, args.invert)
         delay = override_delay if override_delay is not None else frame.info.get("duration", im.info.get("duration", 100))
         if not delay or delay <= 0:
             delay = 100
@@ -217,18 +268,31 @@ def build_g16a(frames: list[tuple[list[int], int]], default_delay: int) -> bytes
     return hdr + body
 
 
+def build_g64a(frames: list[tuple[list[int], int]], default_delay: int) -> bytes:
+    """Assemble the complete 6-bit (64-level) G64A binary payload."""
+    body = b"".join(pack_frame_64(levels, delay) for levels, delay in frames)
+    total = HDR_SIZE + len(body)
+    if total > FLASH_MAX_BYTES:
+        raise ValueError(f"Payload too large: {total} > {FLASH_MAX_BYTES} bytes")
+    hdr = struct.pack(HDR_FMT, MAGIC_64, VERSION, 0, len(frames), default_delay, 0, total)
+    return hdr + body
+
+
 build_gm4a = build_g16a
 
 
-def print_preview(frames: list[tuple[list[int], int]], max_show: int) -> None:
-    """Print 16-level shaded terminal preview of animation frames."""
+def print_preview(frames: list[tuple[list[int], int]], max_show: int, is64: bool = False) -> None:
+    """Print shaded terminal preview of animation frames."""
     count = min(len(frames), max_show)
     for idx in range(count):
         levels, delay = frames[idx]
         print(f"Frame {idx + 1}/{len(frames)} ({delay} ms):")
         print("+" + "-" * COLS + "+")
         for y in range(ROWS):
-            line = "".join(SHADES[levels[y * COLS + x] & 0x0F] for x in range(COLS))
+            if is64:
+                line = "".join(SHADES[(levels[y * COLS + x] & 0x3F) >> 2] for x in range(COLS))
+            else:
+                line = "".join(SHADES[levels[y * COLS + x] & 0x0F] for x in range(COLS))
             print(f"|{line}|")
         print("+" + "-" * COLS + "+")
     if len(frames) > count:
@@ -293,12 +357,14 @@ def upload_serial(payload: bytes, port: str, wait_ack: bool) -> bool:
         return False
 
 
-def stream_serial(frames: list[tuple[list[int], int]], port: str, loops: int) -> None:
-    """Stream 4-bit frames live to RAM via G16F (zero flash wear, unlimited frames)."""
+def stream_serial(frames: list[tuple[list[int], int]], port: str, loops: int, is64: bool = False) -> None:
+    """Stream 4-bit (G16F) or 6-bit (G64F) frames live to RAM (zero flash wear)."""
     import serial
 
-    packets = [(pack_live_frame(levels), delay / 1000.0) for levels, delay in frames]
-    print(f"Streaming {len(packets)} 4-bit frame(s) live to {port} (Ctrl+C to stop)...")
+    packer = pack_live_frame_64 if is64 else pack_live_frame
+    label = "6-bit" if is64 else "4-bit"
+    packets = [(packer(levels), delay / 1000.0) for levels, delay in frames]
+    print(f"Streaming {len(packets)} {label} frame(s) live to {port} (Ctrl+C to stop)...")
     sent_frames = 0
     start_t = time.monotonic()
     next_t = start_t
@@ -389,6 +455,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=f"Maximum number of frames (default: {MAX_FRAMES} for flash upload, unlimited for --stream)",
     )
+    p.add_argument(
+        "--64",
+        dest="use_64",
+        action="store_true",
+        help="Encode as 6-bit (64-level) G64A/G64F (auto-enabled if GIF has BADGEMAGIC_LEVELS=64)",
+    )
     p.add_argument("--preview", action="store_true", help="Print shaded terminal preview and exit")
     p.add_argument(
         "--preview-frames",
@@ -429,23 +501,30 @@ def main() -> int:
         print(f"Error: file not found: {args.gif}", file=sys.stderr)
         return 2
 
+    if not args.use_64 and detect_gif_is64(args.gif):
+        args.use_64 = True
+
+    max_f = MAX_FRAMES_64 if args.use_64 else MAX_FRAMES
     if args.max_frames is None and not args.stream:
-        args.max_frames = MAX_FRAMES
+        args.max_frames = max_f
     elif args.max_frames is not None and not args.stream:
-        args.max_frames = min(args.max_frames, MAX_FRAMES)
+        args.max_frames = min(args.max_frames, max_f)
 
     frames, default_delay = load_gif_frames(args.gif, args)
     if args.stream:
-        print(f"{args.gif}: {len(frames)} frame(s) ({len(frames) * LIVE_PACKET_SIZE} B live 4-bit stream)")
+        pkt_sz = LIVE_PACKET_SIZE_64 if args.use_64 else LIVE_PACKET_SIZE
+        bits_lbl = "6-bit G64F" if args.use_64 else "4-bit G16F"
+        print(f"{args.gif}: {len(frames)} frame(s) ({len(frames) * pkt_sz} B live {bits_lbl} stream)")
     else:
-        payload = build_g16a(frames, default_delay)
-        print(f"{args.gif}: {len(frames)} frame(s), {len(payload)} / {FLASH_MAX_BYTES} bytes (4-bit G16A)")
+        payload = build_g64a(frames, default_delay) if args.use_64 else build_g16a(frames, default_delay)
+        fmt_lbl = "6-bit G64A" if args.use_64 else "4-bit G16A"
+        print(f"{args.gif}: {len(frames)} frame(s), {len(payload)} / {FLASH_MAX_BYTES} bytes ({fmt_lbl})")
         if args.save_bin is not None:
             args.save_bin.write_bytes(payload)
-            print(f"Saved G16A binary to {args.save_bin}")
+            print(f"Saved {fmt_lbl} binary to {args.save_bin}")
 
     if args.preview:
-        print_preview(frames, args.preview_frames)
+        print_preview(frames, args.preview_frames, is64=args.use_64)
         return 0
 
     port = args.port or find_serial_port()
@@ -454,7 +533,7 @@ def main() -> int:
         return 1
 
     if args.stream:
-        stream_serial(frames, port, args.loops)
+        stream_serial(frames, port, args.loops, is64=args.use_64)
         return 0
 
     ok = upload_serial(payload, port, not args.no_wait_ack)

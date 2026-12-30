@@ -64,9 +64,9 @@ def _max_bilinear(
 
 
 def _quantize(buf: list[list[float]]) -> list[list[int]]:
-    """Quantize a float buffer smoothly into integer levels 0..15."""
+    """Quantize a float buffer (0..15) smoothly into native 64-level ints 0..63."""
     return [
-        [max(0, min(MAX_LEVEL, round(buf[y][x]))) for x in range(COLS)]
+        [max(0, min(63, round(buf[y][x] * (63.0 / 15.0)))) for x in range(COLS)]
         for y in range(ROWS)
     ]
 

@@ -5,7 +5,7 @@
 #include "decaydiag.h"
 
 /* Entries of the menu */
-enum { ENTRY_ANIMATION, ENTRY_PAIRING, ENTRY_CLOCK, ENTRY_GAMES, ENTRY_SECURITY, ENTRY_OFF };
+enum { ENTRY_ANIMATION, ENTRY_PAIRING, ENTRY_GAMES, ENTRY_SECURITY, ENTRY_OFF };
 
 /* Boots with picture 1 on the display */
 static void start_with_message(void)
@@ -82,29 +82,6 @@ static void pairing(void)
 	check(mode == MENU && !seen.advertising, "leaving BT-PAIRING turns Bluetooth off");
 }
 
-static void clock_mode(void)
-{
-	struct message *m = still(1);
-
-	start();
-	m->data[41] = 23; // time of day in the message
-	m->data[42] = 59;
-	m->data[43] = 30;
-	open_entry(ENTRY_PAIRING);
-	check(send(m) == 0, "time message accepted in BT-PAIRING");
-	run(2000);
-	check(seen.rtc_set == 0, "the clock of the Bluetooth stack is left alone");
-	open_entry(ENTRY_CLOCK);
-	press(&key2, HOLD);
-	run(1500);
-	check(shows_text("23:59", 2, 2), "the clock shows the time of the message");
-	run(30000);
-	check(shows_text("00:00", 2, 2), "it goes on and stays until it is closed");
-	press(&key2, HOLD);
-	run(11000);
-	check(mode == NORMAL && shows(1), "the message is back");
-}
-
 static void games(void)
 {
 	bool steady = true;
@@ -112,8 +89,8 @@ static void games(void)
 	start_with_message();
 	open_entry(ENTRY_GAMES);
 	press(&key2, HOLD);
-	run(900);
-	check(mode == GAME, "Snake runs");
+	run(400);
+	check(mode == GAME && ble_link_active() == BLELINK_ARC, "ARC runs");
 	send_usb(still(2));
 	run(1000);
 	for (int i = 0; i < 40; i++) {
@@ -123,13 +100,16 @@ static void games(void)
 	check(steady, "a message ends the game and stays on the display");
 
 	for (int game = 0; game < 3; game++) {
-		open_entry(ENTRY_GAMES);
+		if (game == 0)
+			open_entry(ENTRY_GAMES);
+		else
+			press(&key2, HOLD); /* already in MENU with cursor on GAMES */
 		for (int i = 0; i < game; i++)
 			press(&key2, TAP);
 		press(&key2, HOLD);
 		check(mode == GAME, "game runs");
-		run(90000);
-		check(mode == NORMAL && shows(2), "the message is back when the game is over");
+		press(&key2, HOLD);
+		check(mode == MENU && ble_link_active() == BLELINK_NONE, "holding KEY2 exits game to menu");
 	}
 }
 
@@ -916,14 +896,9 @@ static void key1_stuck(void)
 	check(seen.power_off, "OFF works when KEY1 looks pressed all the time");
 }
 
-static uint8_t get_bcm_val(int x, int y)
+static uint8_t get_grey_val(int x, int y)
 {
-	uint8_t b = (fb[x] >> y) & 1u;
-	for (int p = 1; p < GS_BCM_PLANES; p++) {
-		if ((fb_bcm[p - 1][x] >> y) & 1u)
-			b |= (uint8_t)(1u << p);
-	}
-	return b;
+	return grey_fb[grey_front][y * LED_COLS + x];
 }
 
 static bool shows_gs(int offset)
@@ -931,7 +906,19 @@ static bool shows_gs(int offset)
 	for (int y = 0; y < LED_ROWS; y++) {
 		for (int x = 0; x < LED_COLS; x++) {
 			uint8_t exp = (x + y + offset) & 0x0F;
-			if (get_bcm_val(x, y) != gs4_gamma_lut[exp])
+			if (get_grey_val(x, y) != gs4_to_64(exp))
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool shows_gs64(int offset)
+{
+	for (int y = 0; y < LED_ROWS; y++) {
+		for (int x = 0; x < LED_COLS; x++) {
+			uint8_t exp = (uint8_t)((x + y + offset) & 0x3F);
+			if (get_grey_val(x, y) != exp)
 				return false;
 		}
 	}
@@ -946,6 +933,26 @@ static void pack_gs_pixels(uint8_t *dst, int offset)
 			uint8_t v = (x + y + offset) & 0x0F;
 			dst[y * (LED_COLS / 2) + (x >> 1)] |= v << ((x & 1) * 4);
 		}
+	}
+}
+
+static void pack_gs64_pixels(uint8_t *dst, int offset)
+{
+	memset(dst, 0, GS64_FRAME_BYTES);
+	for (int i = 0; i < LED_ROWS * LED_COLS; i += 4) {
+		int x0 = i % LED_COLS, y0 = i / LED_COLS;
+		uint32_t v = 0;
+		for (int k = 0; k < 4; k++) {
+			int idx = i + k;
+			int x = idx % LED_COLS, y = idx / LED_COLS;
+			uint32_t lv = (uint32_t)((x + y + offset) & 0x3F);
+			v |= lv << (k * 6);
+		}
+		(void)x0; (void)y0;
+		int j = (i / 4) * 3;
+		dst[j + 0] = (uint8_t)(v & 0xFF);
+		dst[j + 1] = (uint8_t)((v >> 8) & 0xFF);
+		dst[j + 2] = (uint8_t)((v >> 16) & 0xFF);
 	}
 }
 
@@ -985,7 +992,7 @@ static void grayscale_anim(void)
 		check(legacy_usb_rx(buf + at, chunk) == 0, "4-bit grayscale chunk accepted");
 	}
 	run(20);
-	check(fb_grayscale == 1 && shows_gs(0), "frame 0 shows all 16 gamma-mapped BCM levels");
+	check(fb_grayscale == 1 && shows_gs(0), "frame 0 shows all 16 levels mapped to 64-level grey_fb");
 	run(60);
 	check(shows_gs(1), "frame 1 shown after 60 ms");
 	run(100);
@@ -1057,31 +1064,31 @@ static void grayscale_vsync_and_live(void)
 	run(5);
 	check(fb_grayscale == 1 && shows_gs(0), "17ms G16A frame 0 displayed");
 
-	// 2. Verify gs_anim_step returns 17 ms and stages behind 6-phase BCM vsync
+	// 2. Verify gs_anim_step returns 17 ms and stages behind 64-level vsync
 	uint16_t ret_delay = gs_anim_step();
 	check(ret_delay == 17, "GS_MIN_DELAY_MS allows 17 ms (~58 FPS)");
 	check(gs_vsync_pending == 1 && shows_gs(0),
-			"frame staged without tearing active BCM planes");
+			"frame staged without tearing active grey_fb");
 
-	// dcol=0, phase=0 -> latches now
+	// gcol=0 -> latches now
 	TMR0_IRQHandler();
 	check(gs_vsync_pending == 0 && shows_gs(1),
-			"vsync latches pending frame at dcol=0 phase=0");
+			"vsync latches pending frame at gcol=0");
 
-	// Stage frame 0 while mid-scan (dcol=0, phase=1) -> must NOT latch yet
+	// Stage frame 0 while mid-scan (gcol=1) -> must NOT latch yet
 	gs_anim_step();
 	check(gs_vsync_pending == 1 && shows_gs(1),
 			"mid-scan staged frame waits for vsync");
-	for (int t = 0; t < 6; t++)
-		TMR0_IRQHandler(); // finish dcol=0 phases 1..5 and dcol=1 phase 0
+	for (int t = 0; t < 10; t++)
+		TMR0_IRQHandler();
 	check(gs_vsync_pending == 1 && shows_gs(1),
-			"mid-scan TMR0 ticks do not tear active BCM planes");
+			"mid-scan TMR0 ticks do not tear active grey_fb");
 
-	// Run remaining ticks until pass/dcol wraps back to 0 (22 dcols * 7 passes * up to 2 sub-ticks)
-	for (int t = 0; t < 320 && gs_vsync_pending; t++)
+	// Finish remaining 22-dcol sweep -> latches cleanly at gcol=0
+	for (int t = 0; t < 30 && gs_vsync_pending; t++)
 		TMR0_IRQHandler();
 	check(gs_vsync_pending == 0 && shows_gs(0),
-			"wrapped 7-pass split-MSB BCM scan latches pending frame cleanly");
+			"wrapped 22-dcol stacked PWM scan latches pending frame cleanly");
 
 	// 3. Send a single 246-byte G16F live frame split into 64+64+64+54 byte chunks; flash untouched
 	uint8_t live1[GS_LIVE_PACKET_SIZE];
@@ -1110,6 +1117,46 @@ static void grayscale_vsync_and_live(void)
 	run(20);
 	check(fb_grayscale == 1 && shows_gs(11),
 			"coalesced G16F frames across 64B boundary display cleanly");
+
+	// 5. Send a 367-byte G64F 64-level live frame (all 64 brightness levels 0..63)
+	uint8_t live64[GS64_LIVE_PACKET_SIZE];
+	memcpy(live64, GS64_LIVE_MAGIC, 4);
+	pack_gs64_pixels(live64 + 4, 5);
+	for (int at = 0; at < (int)sizeof(live64); at += 64) {
+		int chunk = (int)sizeof(live64) - at < 64 ? (int)sizeof(live64) - at : 64;
+		check(legacy_usb_rx(live64 + at, chunk) == 0, "G64F chunk accepted");
+	}
+	run(20);
+	check(fb_grayscale == 1 && shows_gs64(5),
+			"64-level G64F live frame displays all 64 brightness levels cleanly");
+
+	// 6. Upload a 2-frame G64A persistent animation (6bpp packed)
+	uint8_t anim64[sizeof(gs_anim_hdr_t) + 2 * GS64_FRAME_RECORD];
+	gs_anim_hdr_t hdr64 = {
+		.magic = { 'G', '6', '4', 'A' },
+		.version = GS_ANIM_VERSION,
+		.flags = 0,
+		.frame_count = 2,
+		.default_delay = 17,
+		.reserved = 0,
+		.total_bytes = sizeof(anim64),
+	};
+	memcpy(anim64, &hdr64, sizeof(hdr64));
+	int p64 = sizeof(hdr64);
+	for (int f = 0; f < 2; f++) {
+		anim64[p64++] = 17;
+		anim64[p64++] = 0;
+		pack_gs64_pixels(anim64 + p64, f * 13);
+		p64 += GS64_FRAME_BYTES;
+	}
+	for (int at = 0; at < p64; at += 64) {
+		int chunk = p64 - at < 64 ? p64 - at : 64;
+		check(legacy_usb_rx(anim64 + at, chunk) == 0, "G64A chunk accepted");
+	}
+	run(5);
+	check(fb_grayscale == 1 && shows_gs64(0), "G64A frame 0 displays all 64 levels");
+	run(25);
+	check(shows_gs64(13), "G64A advances to frame 1");
 }
 
 static void make_link_pkt(ble_link_pkt_t *p, uint8_t mode, uint32_t tick)
@@ -1124,11 +1171,8 @@ static void make_link_pkt(ble_link_pkt_t *p, uint8_t mode, uint32_t tick)
 static int gs_energy(void)
 {
 	int sum = 0;
-	for (int x = 0; x < LED_COLS; x++) {
-		sum += __builtin_popcount(fb[x] & 0x7FF) * 1;
-		for (int p = 0; p < GS_BCM_PLANES - 1; p++)
-			sum += __builtin_popcount(fb_bcm[p][x] & 0x7FF) * (1 << (p + 1));
-	}
+	for (int i = 0; i < LED_ROWS * LED_COLS; i++)
+		sum += grey_fb[grey_front][i];
 	return sum;
 }
 
@@ -1141,10 +1185,8 @@ static void ble_link_modes(void)
 
 	start_with_message();
 
-	// 1. Enter ARC from Games submenu (index 3)
+	// 1. Enter ARC from Games submenu (index 0)
 	open_entry(ENTRY_GAMES);
-	for (int i = 0; i < 3; i++)
-		press(&key2, TAP);
 	press(&key2, HOLD);
 	check(mode == GAME && ble_link_active() == BLELINK_ARC && fb_grayscale == 1 &&
 	      seen.ble_rf_active && !seen.ble_link_active,
@@ -1188,10 +1230,9 @@ static void ble_link_modes(void)
 	      ble_link_active() == BLELINK_NONE && fb_grayscale == 0,
 			"leaving ARC stops RF_PHY radio and restores 1-bit mode");
 
-	// 2. Enter KOI POND from Games submenu (index 4; menu_cursor is already on GAMES)
+	// 2. Enter KOI POND from Games submenu (index 1; menu_cursor is already on GAMES)
 	press(&key2, HOLD);
-	for (int i = 0; i < 4; i++)
-		press(&key2, TAP);
+	press(&key2, TAP);
 	press(&key2, HOLD);
 	check(mode == GAME && ble_link_active() == BLELINK_KOI && fb_grayscale == 1 &&
 	      seen.ble_link_active && !seen.ble_rf_active,
@@ -1327,9 +1368,9 @@ static void ble_link_optical(void)
 	decay_sim_reset();
 	start_with_message();
 
-	// 1. Enter Games -> OPTICAL (index 5)
+	// 1. Enter Games -> OPTICAL (index 2)
 	open_entry(ENTRY_GAMES);
-	for (int i = 0; i < 5; i++)
+	for (int i = 0; i < 2; i++)
 		press(&key2, TAP);
 	press(&key2, HOLD);
 	check(mode == GAME && ble_link_active() == BLELINK_OPTICAL && fb_grayscale == 1 &&
@@ -1473,7 +1514,6 @@ static void without_key1(void)
 const struct test tests[] = {
 	{ "menu", menu },
 	{ "pairing", pairing },
-	{ "clock", clock_mode },
 	{ "games", games },
 	{ "pin", pin },
 	{ "off_with_key1", off_with_key1 },

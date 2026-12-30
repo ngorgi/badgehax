@@ -220,10 +220,10 @@ def _draw_aa_line(
 
 
 def _quantize(buf: list[list[float]]) -> list[list[int]]:
-    """Round float buffer (0..15) to integer grid strictly in 0..15."""
+    """Quantize float buffer (0..15) smoothly into native 64-level ints 0..63."""
     out: list[list[int]] = []
     for row in buf:
-        out.append([int(round(_clamp(v, 0.0, MAX_LEVEL))) for v in row])
+        out.append([int(round(_clamp(v, 0.0, MAX_LEVEL) * (63.0 / 15.0))) for v in row])
     return out
 
 

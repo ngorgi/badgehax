@@ -201,8 +201,8 @@ static void set_max(uint8_t buf[LED_ROWS][LED_COLS], int x, int y, int v)
 {
 	if (x < 0 || x >= LED_COLS || y < 0 || y >= LED_ROWS || v <= 0)
 		return;
-	if (v > 15)
-		v = 15;
+	if (v > 63)
+		v = 63;
 	if (v > buf[y][x])
 		buf[y][x] = (uint8_t)v;
 }
@@ -212,7 +212,7 @@ static void add_clamped(uint8_t buf[LED_ROWS][LED_COLS], int x, int y, int v)
 	if (x < 0 || x >= LED_COLS || y < 0 || y >= LED_ROWS || v <= 0)
 		return;
 	int nv = (int)buf[y][x] + v;
-	buf[y][x] = (uint8_t)(nv > 15 ? 15 : nv);
+	buf[y][x] = (uint8_t)(nv > 63 ? 63 : nv);
 }
 
 static void splat_soft(uint8_t buf[LED_ROWS][LED_COLS], int x_q4, int y_q4,
@@ -246,16 +246,6 @@ static void splat_soft(uint8_t buf[LED_ROWS][LED_COLS], int x_q4, int y_q4,
 				add_clamped(buf, x, y, v);
 			else
 				set_max(buf, x, y, v);
-		}
-	}
-}
-
-static void pack_4bpp(const uint8_t buf[LED_ROWS][LED_COLS], uint8_t out[GS_FRAME_BYTES])
-{
-	for (int y = 0; y < LED_ROWS; y++) {
-		uint8_t *row = out + y * (LED_COLS / 2);
-		for (int x = 0; x < LED_COLS; x += 2) {
-			row[x >> 1] = (uint8_t)((buf[y][x] & 0x0F) | ((buf[y][x + 1] & 0x0F) << 4));
 		}
 	}
 }
@@ -549,13 +539,13 @@ static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
 		if (ex_local_q4 < -32 || ex_local_q4 > ((LED_COLS + 2) << 4))
 			continue;
 		int ey_q4 = bridge_y_q4 + (isin64((int)(sim_tick / 2u) + e * 11 + (ex_world_q4 >> 6)) * 28) / 127;
-		int b = 2 + (prox * 10) / 255;
+		int b = 8 + (prox * 42) / 255;
 		splat_soft(buf, ex_local_q4, ey_q4, 22, b, 1);
 	}
 
 	/* Facing-edge magnetic corona blooming inward from the bezel bridge anchor */
 	int corona_len = 3 + (prox * 26) / 255;
-	int corona_peak = 1 + (prox * 14) / 255;
+	int corona_peak = 4 + (prox * 58) / 255;
 	for (int d = 0; d < corona_len && d < LED_COLS; d++) {
 		int x = edge_x + dir * d;
 		int gap_d = d + 2; /* distance from bezel center (45) */
@@ -586,14 +576,14 @@ static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
 			/* Pinch to bridge_y_q4 right at the 3-px bezel gap; fan out inward */
 			int pull_y = bridge_y_q4 + ((base_y_q4 - bridge_y_q4) * frac) / 256;
 			int y_q4 = pull_y + (sway * (64 + frac)) / 320;
-			int fade = ((256 - frac) * (2 + (prox * 13) / 255)) >> 8;
+			int fade = ((256 - frac) * (8 + (prox * 54) / 255)) >> 8;
 			splat_soft(buf, x << 4, y_q4, 18, fade, 0);
 		}
 	}
 
 	/* Hot-spot discharge glowing directly on the facing edge at bridge_y */
 	if (prox > 20)
-		splat_soft(buf, edge_x << 4, bridge_y_q4, 24, 2 + (prox * 13) / 255, 1);
+		splat_soft(buf, edge_x << 4, bridge_y_q4, 24, 8 + (prox * 55) / 255, 1);
 
 	/* Crackling lightning arcs synchronized at bridge_y across the 3-px bezel gap */
 	int arc_chance = prox > 70 ? ((prox - 70) * 255) / 185 : 0;
@@ -614,7 +604,7 @@ static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
 			int cur_y = anchor_y;
 			for (int d = 0; d <= reach; d++) {
 				int x = edge_x + dir * d;
-				int core = 15 - (d * 6) / (reach + 1);
+				int core = 63 - (d * 24) / (reach + 1);
 				int halo = core / 2;
 				set_max(buf, x, cur_y, core);
 				set_max(buf, x, cur_y - 1, halo);
@@ -629,14 +619,14 @@ static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
 			}
 			/* Soft impact glow at tip */
 			int tip_x = edge_x + dir * reach;
-			splat_soft(buf, tip_x << 4, cur_y << 4, 28, 10, 1);
+			splat_soft(buf, tip_x << 4, cur_y << 4, 28, 42, 1);
 		}
 	}
 
 	/* Tiny status pulse in far corner when no peer is in range */
 	if (total_units == 1) {
 		int far_x = face_right ? 1 : (LED_COLS - 2);
-		int p = 3 + ((isin64((int)sim_tick) + 127) * 6) / 254;
+		int p = 12 + ((isin64((int)sim_tick) + 127) * 26) / 254;
 		set_max(buf, far_x, 1, p);
 	}
 }
@@ -717,13 +707,13 @@ static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 	int win_y0_q4 = win_y0 << 4;
 	int t = (int)sim_tick;
 
-	/* Subtle seamless pond caustics across the entire virtual tank */
+	/* Subtle seamless pond caustics across the entire virtual tank (0..12) */
 	for (int y = 0; y < LED_ROWS; y++) {
 		int wy = win_y0 + y;
 		for (int x = 0; x < LED_COLS; x++) {
 			int w1 = isin64((x * 2) + wy * 3 + (t >> 2));
 			int w2 = icos64((x * 3) - wy * 2 - (t >> 3));
-			int c = (w1 + w2 + 254) * 3 / 508; /* 0..3 */
+			int c = (w1 + w2 + 254) * 12 / 508; /* 0..12 */
 			if (c > 0)
 				buf[y][x] = (uint8_t)c;
 		}
@@ -734,7 +724,7 @@ static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 		if (!ripples[i].active)
 			continue;
 		int r_q4 = (int)ripples[i].age * 10 + 8;
-		int fade = 13 - ((int)ripples[i].age * 13) / 38;
+		int fade = 54 - ((int)ripples[i].age * 54) / 38;
 		if (fade <= 0)
 			continue;
 		int rx_q4 = (int)ripples[i].x << 4;
@@ -783,7 +773,7 @@ static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 		for (int w = 1; w <= 5; w++) {
 			int back = w * 18;
 			int spread = 10 + w * 8;
-			int wb = 5 - w;
+			int wb = (5 - w) * 4;
 			if (wb <= 0)
 				continue;
 			int wbx = hx_q4 - (hux_q4 * back) / 16;
@@ -827,20 +817,20 @@ static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 			int bright;
 			if (seg == 0) {
 				radius_q4 = 24;
-				bright = 15; /* luminous nose */
+				bright = 63; /* luminous nose */
 			} else if (seg <= 2) {
 				radius_q4 = 30 - seg * 2;
-				bright = 14 - (seg & 1);
+				bright = 59 - seg * 3;
 			} else if (seg <= 5) {
 				radius_q4 = 28 - seg * 2;
-				bright = ((kc->calico >> (seg - 2)) & 1) ? 11 : 15; /* calico crest */
+				bright = ((kc->calico >> (seg - 2)) & 1) ? 44 : 63; /* calico crest */
 			} else if (seg == 6) {
 				radius_q4 = 20;
-				bright = 9;
+				bright = 38;
 			} else {
 				/* Flowing translucent fanned caudal tail perpendicular to spine */
 				radius_q4 = 14 + (seg - 7) * 5;
-				bright = 7 - (seg - 7) * 2;
+				bright = 29 - (seg - 7) * 8;
 				int fan = (seg - 6) * 14;
 				int fxo = (nx_q4 * fan) / 16;
 				int fyo = (ny_q4 * fan) / 16;
@@ -855,8 +845,8 @@ static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 				int fby = sy_local_q4 - (uy_q4 * 6) / 16;
 				int pxo = (nx_q4 * fin_off) / 16;
 				int pyo = (ny_q4 * fin_off) / 16;
-				splat_soft(buf, fbx - pxo, fby - pyo, 15, 6, 1);
-				splat_soft(buf, fbx + pxo, fby + pyo, 15, 6, 1);
+				splat_soft(buf, fbx - pxo, fby - pyo, 15, 25, 1);
+				splat_soft(buf, fbx + pxo, fby + pyo, 15, 25, 1);
 			}
 
 			splat_soft(buf, sx_q4, sy_local_q4, radius_q4, bright, 0);
@@ -879,7 +869,7 @@ static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 		text[3] = (char)('0' + tot);
 		text[4] = '\0';
 
-		int bright = slot_hud_timer < 12 ? (slot_hud_timer * 15 + 11) / 12 : 15;
+		int bright = slot_hud_timer < 12 ? (slot_hud_timer * 63 + 11) / 12 : 63;
 		int border_b = (bright * 4) / 15;
 
 		for (int y = 1; y <= 9; y++) {
@@ -1085,38 +1075,38 @@ static void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
 	if (opt_is_scanner) {
 		const char *lbl = opt_grace_is_cal ? "CAL" : "SCAN";
 		int lx = opt_grace_is_cal ? 13 : 10;
-		draw_str_5x7(buf, lbl, lx, 1, 15);
+		draw_str_5x7(buf, lbl, lx, 1, 63);
 		int bar_w = (opt_grace_ticks * LED_COLS) / OPT_GRACE_FRAMES;
 		if (bar_w > LED_COLS)
 			bar_w = LED_COLS;
 		int x0 = (LED_COLS - bar_w) / 2;
 		for (int x = x0; x < x0 + bar_w; x++)
-			buf[10][x] = 15;
+			buf[10][x] = 63;
 		return;
 	}
 
 	if (!opt_peer_seen || (int32_t)(sim_ms - opt_scanner_last_ms) > PEER_TIMEOUT_MS) {
-		int br = 9 + (isin64((int)sim_tick * 2) * 4) / 127;
+		int br = 38 + (isin64((int)sim_tick * 2) * 18) / 127;
 		draw_str_5x7(buf, "OPTIC", 7, 2, br);
 		int dot_x = (int)((sim_tick / 2u) % (uint32_t)LED_COLS);
-		set_max(buf, dot_x, 10, 15);
-		if (dot_x > 0) set_max(buf, dot_x - 1, 10, 7);
-		if (dot_x < LED_COLS - 1) set_max(buf, dot_x + 1, 10, 7);
+		set_max(buf, dot_x, 10, 63);
+		if (dot_x > 0) set_max(buf, dot_x - 1, 10, 30);
+		if (dot_x < LED_COLS - 1) set_max(buf, dot_x + 1, 10, 30);
 		return;
 	}
 
 	if (opt_rx_flags & OPT_FLAG_CAL_ACTIVE) {
-		draw_str_5x7(buf, "CAL", 13, 2, 15);
+		draw_str_5x7(buf, "CAL", 13, 2, 63);
 		int pos = (int)((sim_tick * 2u) % (uint32_t)(LED_COLS * 2));
 		int sx = pos < LED_COLS ? pos : (LED_COLS * 2 - 1 - pos);
-		splat_soft(buf, sx << 4, 10 << 4, 48, 15, 0);
+		splat_soft(buf, sx << 4, 10 << 4, 48, 63, 0);
 	} else {
 		for (int i = 0; i < OPT_DCOLS; i++) {
-			int target = (int)opt_rx_zones[i] << 4;
+			int target = (int)gs4_to_64(opt_rx_zones[i]) << 4;
 			int cur = (int)opt_disp_q4[i];
 			cur += (target - cur) / 2;
 			if (cur < 0) cur = 0;
-			if (cur > 240) cur = 240;
+			if (cur > 63 * 16) cur = 63 * 16;
 			opt_disp_q4[i] = (uint16_t)cur;
 		}
 
@@ -1128,10 +1118,10 @@ static void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
 			else if (!(x & 1) && z > 0)
 				v_q4 = (v_q4 * 3 + opt_disp_q4[z - 1]) >> 2;
 
-			if (v_q4 <= 4)
+			if (v_q4 <= 8)
 				continue;
 
-			int h_q4 = (v_q4 * 10) / 15; /* 0..160 (rows y=10..1) */
+			int h_q4 = (v_q4 * 10) / 63; /* 0..160 (rows y=10..1) */
 			for (int y = LED_ROWS - 1; y >= 1; y--) {
 				int dy_q4 = ((LED_ROWS - 1) - y) << 4;
 				if (dy_q4 >= h_q4 + 16)
@@ -1139,10 +1129,10 @@ static void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
 				int b;
 				if (dy_q4 + 16 <= h_q4) {
 					int dist_top = h_q4 - dy_q4;
-					b = dist_top < 24 ? 15 : (4 + (11 * (160 - dist_top)) / 160);
+					b = dist_top < 24 ? 63 : (16 + (47 * (160 - dist_top)) / 160);
 				} else {
 					int frac = h_q4 - dy_q4;
-					b = (frac * 15) / 16;
+					b = (frac * 63) / 16;
 				}
 				if (b > 0)
 					set_max(buf, x, y, b);
@@ -1155,10 +1145,10 @@ static void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
 				opt_cursor_x_q4 = target_x_q4;
 			else
 				opt_cursor_x_q4 = (int16_t)(opt_cursor_x_q4 + (target_x_q4 - opt_cursor_x_q4) / 2);
-			if (opt_cursor_vis < 15)
-				opt_cursor_vis = (uint8_t)(opt_cursor_vis + 3 > 15 ? 15 : opt_cursor_vis + 3);
+			if (opt_cursor_vis < 63)
+				opt_cursor_vis = (uint8_t)(opt_cursor_vis + 12 > 63 ? 63 : opt_cursor_vis + 12);
 		} else if (opt_cursor_vis > 0) {
-			opt_cursor_vis = (uint8_t)(opt_cursor_vis > 2 ? opt_cursor_vis - 2 : 0);
+			opt_cursor_vis = (uint8_t)(opt_cursor_vis > 8 ? opt_cursor_vis - 8 : 0);
 		}
 
 		if (opt_cursor_vis > 0) {
@@ -1174,7 +1164,7 @@ static void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
 
 	if (opt_hud_timer > 0) {
 		opt_hud_timer--;
-		int bright = opt_hud_timer < 8 ? (opt_hud_timer * 15 + 7) / 8 : 15;
+		int bright = opt_hud_timer < 8 ? (opt_hud_timer * 63 + 7) / 8 : 63;
 		int border_b = (bright * 4) / 15;
 		const char *lbl = (opt_hud_kind == 2) ? "CAL" : "DISP";
 		int lx = (opt_hud_kind == 2) ? 13 : 10;
@@ -1194,7 +1184,6 @@ static void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
 static void render_and_submit(void)
 {
 	uint8_t buf[LED_ROWS][LED_COLS];
-	uint8_t px[GS_FRAME_BYTES];
 
 	if (active_mode == BLELINK_ARC)
 		render_arc(buf);
@@ -1205,8 +1194,7 @@ static void render_and_submit(void)
 	else
 		return;
 
-	pack_4bpp(buf, px);
-	gs_commit_packed_frame(px);
+	gs_commit_levels64(&buf[0][0]);
 }
 
 static void koi_move_slot(uint8_t move_up)

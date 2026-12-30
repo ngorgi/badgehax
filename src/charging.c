@@ -38,8 +38,8 @@ static void set_px(uint8_t buf[LED_ROWS][LED_COLS], int x, int y, int v)
 {
 	if (x < 0 || x >= LED_COLS || y < 0 || y >= LED_ROWS || v <= 0)
 		return;
-	if (v > 15)
-		v = 15;
+	if (v > 63)
+		v = 63;
 	buf[y][x] = (uint8_t)v;
 }
 
@@ -65,16 +65,6 @@ static void draw_str_3x5(uint8_t buf[LED_ROWS][LED_COLS], const char *s, int col
 	}
 }
 
-static void pack_4bpp(const uint8_t buf[LED_ROWS][LED_COLS], uint8_t out[GS_FRAME_BYTES])
-{
-	for (int y = 0; y < LED_ROWS; y++) {
-		uint8_t *row = out + y * (LED_COLS / 2);
-		for (int x = 0; x < LED_COLS; x += 2) {
-			row[x >> 1] = (uint8_t)((buf[y][x] & 0x0F) | ((buf[y][x + 1] & 0x0F) << 4));
-		}
-	}
-}
-
 static int compute_pct_from_ema(void)
 {
 	int pct = batt_raw2percent(ema_raw);
@@ -86,7 +76,6 @@ static int compute_pct_from_ema(void)
 static void render_charging(void)
 {
 	uint8_t buf[LED_ROWS][LED_COLS];
-	uint8_t px[GS_FRAME_BYTES];
 	memset(buf, 0, sizeof(buf));
 
 	int chg_pin = charging_status();
@@ -95,21 +84,21 @@ static void render_charging(void)
 	int is_full = (!chg_pin && pct >= 98) || (!chg_pin && usb_on && pct >= 95);
 	int disp_pct = is_full ? 100 : pct;
 
-	/* Smooth triangle wave 0..7 for gentle pulsing */
-	int phase16 = (int)(anim_tick & 15u);
-	int tri = phase16 < 8 ? phase16 : (15 - phase16);
+	/* Smooth triangle wave 0..31 for silky 64-level pulsing */
+	int phase64 = (int)(anim_tick & 63u);
+	int tri = phase64 < 32 ? phase64 : (63 - phase64);
 
 	/* Outer battery casing: x = 1..22, y = 1..9 */
 	for (int x = 1; x <= 22; x++) {
-		set_px(buf, x, 1, 8);
-		set_px(buf, x, 9, 8);
+		set_px(buf, x, 1, 32);
+		set_px(buf, x, 9, 32);
 	}
 	for (int y = 2; y <= 8; y++) {
-		set_px(buf, 1, y, 8);
-		set_px(buf, 22, y, 8);
+		set_px(buf, 1, y, 32);
+		set_px(buf, 22, y, 32);
 	}
 	/* Positive terminal nub: x = 23..24, y = 3..7 */
-	int nub_b = is_full ? 14 : 9;
+	int nub_b = is_full ? 56 : 36;
 	for (int y = 3; y <= 7; y++) {
 		set_px(buf, 23, y, nub_b);
 		set_px(buf, 24, y, nub_b);
@@ -117,10 +106,10 @@ static void render_charging(void)
 
 	/* Inner progress cavity: x = 3..20 (18 cols), y = 3..7 (5 rows) */
 	if (disp_pct < 0) {
-		int warn_b = 4 + tri;
+		int warn_b = 14 + (tri * 40) / 31;
 		for (int i = 0; i < 18; i++) {
 			int x = 3 + i;
-			int bar_b = ((i & 3) < 2) ? warn_b : 1;
+			int bar_b = ((i & 3) < 2) ? warn_b : 4;
 			for (int y = 3; y <= 7; y++) {
 				set_px(buf, x, y, bar_b);
 			}
@@ -129,9 +118,9 @@ static void render_charging(void)
 		int fill_q4 = (disp_pct * 18 * 16) / 100;
 		int full_cols = fill_q4 >> 4;
 		int frac = fill_q4 & 15;
-		int shimmer_span = (full_cols > 0 ? full_cols : 1) + 4;
-		int wave_pos = (int)(anim_tick % (uint32_t)shimmer_span);
-		int full_b = 13 + ((tri * 2) / 7); /* 13..15 steady breathing */
+		int shimmer_span = ((full_cols > 0 ? full_cols : 1) + 4) << 2;
+		int wave_pos_q2 = (int)((anim_tick * 2u) % (uint32_t)shimmer_span);
+		int full_b = 50 + (tri * 13) / 31; /* 50..63 steady breathing */
 
 		for (int i = 0; i < 18; i++) {
 			int x = 3 + i;
@@ -140,21 +129,19 @@ static void render_charging(void)
 				if (is_full) {
 					v = full_b;
 				} else {
-					v = 10;
-					int d = wave_pos - i;
-					if (d == 0)
-						v = 15;
-					else if (d == 1 || d == -1)
-						v = 13;
-					else if (d == 2 || d == -2)
-						v = 11;
+					v = 40;
+					int d = wave_pos_q2 - (i << 2);
+					if (d < 0)
+						d = -d;
+					if (d < 12)
+						v = 40 + ((12 - d) * 23) / 12; /* smooth 40..63 shimmer */
 				}
 			} else if (i == full_cols && frac > 0) {
-				v = (10 * frac + 8) >> 4;
-				if (v < 2)
-					v = 2;
+				v = (40 * frac + 8) >> 4;
+				if (v < 4)
+					v = 4;
 			} else {
-				v = 1;
+				v = 4;
 			}
 			for (int y = 3; y <= 7; y++) {
 				set_px(buf, x, y, v);
@@ -162,7 +149,7 @@ static void render_charging(void)
 		}
 	}
 
-	/* Right side: percentage text at brightness 15 */
+	/* Right side: percentage text at full 63 brightness */
 	char text[5];
 	int tx;
 	if (disp_pct < 0) {
@@ -190,11 +177,11 @@ static void render_charging(void)
 		text[2] = '\0';
 		tx = 33;
 	}
-	draw_str_3x5(buf, text, tx, 3, 15);
+	draw_str_3x5(buf, text, tx, 3, 63);
 
 	/* Crisp 3x6 lightning bolt when actively charging (x = 26..28, y = 2..7) */
 	if (!is_full && disp_pct >= 0 && disp_pct < 100) {
-		int bolt_b = 6 + (tri * 9) / 7; /* 6..15 smooth pulse */
+		int bolt_b = 22 + (tri * 41) / 31; /* 22..63 smooth pulse */
 		set_px(buf, 28, 2, bolt_b);
 		set_px(buf, 27, 3, bolt_b);
 		set_px(buf, 26, 4, bolt_b);
@@ -205,8 +192,7 @@ static void render_charging(void)
 		set_px(buf, 26, 7, bolt_b);
 	}
 
-	pack_4bpp(buf, px);
-	gs_commit_packed_frame(px);
+	gs_commit_levels64(&buf[0][0]);
 }
 
 void charging_poll_tick(void)

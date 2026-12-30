@@ -16,7 +16,7 @@ import random
 COLS = 44
 ROWS = 11
 TARGET_MS = 17
-MAX_LEVEL = 15
+MAX_LEVEL = 63
 TAU = 2.0 * math.pi
 
 

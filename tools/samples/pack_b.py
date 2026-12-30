@@ -18,8 +18,8 @@ import random
 
 COLS = 44
 ROWS = 11
-LEVELS = 16
-MAX_LEVEL = 15
+LEVELS = 64
+MAX_LEVEL = 63
 FPS_DURATION_MS = 17
 
 

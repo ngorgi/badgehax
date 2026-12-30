@@ -22,9 +22,9 @@ from PIL import Image
 
 COLS = 44
 ROWS = 11
-LEVELS = 16
-GRAY_LEVELS = tuple(round(i * 255 / 15) for i in range(16))
-PALETTE = [v for level in GRAY_LEVELS for v in (level, level, level)] + [0] * (256 - 16) * 3
+LEVELS = 64
+GRAY_LEVELS = tuple(round(i * 255 / (LEVELS - 1)) for i in range(LEVELS))
+PALETTE = [v for level in GRAY_LEVELS for v in (level, level, level)] + [0] * (256 - LEVELS) * 3
 OUT_DIR = Path(__file__).resolve().parent
 
 
@@ -65,7 +65,7 @@ def save_gif(name: str, grids: list[list[list[int]]], duration_ms: int) -> Path:
         save_all=True,
         append_images=frames[1:],
         duration=duration_ms,
-        comment=f"BADGEMAGIC_DELAY_MS={duration_ms}".encode("ascii"),
+        comment=f"BADGEMAGIC_DELAY_MS={duration_ms} BADGEMAGIC_LEVELS=64".encode("ascii"),
         loop=0,
         disposal=2,
         optimize=True,
@@ -74,36 +74,39 @@ def save_gif(name: str, grids: list[list[list[int]]], duration_ms: int) -> Path:
 
 
 def make_brightness_test() -> tuple[str, list[list[list[int]]], int]:
-    """16-level calibration bars, anti-aliased gliding dot, and sine gradient."""
-    n_frames = 120
+    """64-level calibration ramp, zoomed dark ramp, gliding spark, and sine wave."""
+    n_frames = 84
     duration_ms = 17
     grids = []
     for f in range(n_frames):
         phase = 2.0 * math.pi * f / n_frames
         g = blank_grid()
 
-        # Rows 0..4: 16 distinct vertical calibration bars (levels 0..15 across 44 cols).
-        for y in range(5):
+        # Rows 0..1: full 0..63 smooth horizontal ramp across 44 cols.
+        for y in (0, 1):
             for x in range(COLS):
-                g[y][x] = (x * LEVELS) // COLS
+                g[y][x] = round(x * 63 / (COLS - 1))
 
-        # Row 5: smooth anti-aliased gliding dot across all 44 columns.
+        # Rows 2..3: zoomed dark-end ramp 0..21 (2 cols per step).
+        for y in (2, 3):
+            for x in range(COLS):
+                g[y][x] = x // 2
+
+        # Row 4: smooth 64-level anti-aliased gliding spark.
         dot_x = (f / n_frames) * COLS
         for x in range(COLS):
             d = min(abs(x - dot_x), COLS - abs(x - dot_x))
-            if d < 2.2:
-                val = math.exp(-(d * d) / 1.1)
-                g[5][x] = to_level(val)
+            if d < 2.6:
+                g[4][x] = to_level(math.exp(-(d * d) / 1.3))
 
-        # Rows 6..10: silky 16-level breathing sine gradient wave.
+        # Rows 5..10: silky 64-level diagonal breathing sine wave (checks zero droop).
         breath = 0.5 + 0.5 * math.sin(phase)
-        for y in range(6, ROWS):
+        for y in range(5, ROWS):
             for x in range(COLS):
                 wave = 0.5 + 0.5 * math.sin(
-                    2.0 * math.pi * x / COLS * 1.5 - phase + (y - 6) * 0.30
+                    2.0 * math.pi * x / COLS * 1.5 - phase + (y - 5) * 0.32
                 )
-                val = 0.78 * wave + 0.22 * breath
-                g[y][x] = to_level(val)
+                g[y][x] = to_level(0.80 * wave + 0.20 * breath)
 
         grids.append(g)
     return "brightness_test.gif", grids, duration_ms

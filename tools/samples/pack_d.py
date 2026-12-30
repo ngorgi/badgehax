@@ -16,7 +16,7 @@ import random
 COLS = 44
 ROWS = 11
 TARGET_MS = 17
-MAX_LVL = 15
+MAX_LVL = 63
 
 
 def blank_grid() -> list[list[int]]:

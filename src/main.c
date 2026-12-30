@@ -12,11 +12,9 @@
 #if HW_KEY_COUNT == 4
 #include "auxbtn.h"
 #endif
-#include "game.h"
-#include "flappy.h"
-#include "pong.h"
 #include "blelink.h"
 #include "decaydiag.h"
+#include "greycal.h"
 
 #include "power.h"
 #include "charging.h"
@@ -41,7 +39,6 @@ enum MODES {
 	MENU = 0,
     NORMAL,
     DOWNLOAD,
-    CLOCK,
 	GAME,
 	CHARGING,
 	POWER_OFF,
@@ -49,21 +46,19 @@ enum MODES {
 };
 
 static int menu_cursor=0;
-#define MENU_ITEMS_COUNT 6
+#define MENU_ITEMS_COUNT 5
 static const char *menu_labels[] = {
 	"ANIMATION",
 	"BT-PAIRING",
-	"CLOCK MODE",
 	"GAMES",
 	"SECURITY",
 	"OFF"
 };
 #define MENU_IDX_ANIMATION 0
 #define MENU_IDX_BLE       1
-#define MENU_IDX_CLOCK     2
-#define MENU_IDX_GAMES     3
-#define MENU_IDX_SECURITY  4
-#define MENU_IDX_OFF       5
+#define MENU_IDX_GAMES     2
+#define MENU_IDX_SECURITY  3
+#define MENU_IDX_OFF       4
 
 #define ANI_BASE_SPEED_T      (200000) // uS
 #define ANI_MARQUE_SPEED_T    (100000) // uS
@@ -79,8 +74,6 @@ static const char *menu_labels[] = {
 #define ANI_FLASH           (1 << 2)
 #define SCAN_BOOTLD_BTN     (1 << 3)
 #define BLE_NEXT_STEP       (1 << 4)
-#define CLOCK_TICK          (1 << 5)
-#define STOPWATCH_TICK  	(1 << 6)
 #define BLE_OFF_DONE 		(1 << 7)
 #define MENU_IDLE           (1 << 8)
 #define GS_NEXT_STEP        (1 << 9)
@@ -91,26 +84,22 @@ static const char *menu_labels[] = {
 #define GS_STAT             (1 << 14)
 
 #define TMR0_1BIT_TICKS     ((FREQ_SYS / 2000) / 2)
-#define TMR0_GS_BASE_TICKS  (FREQ_SYS / 1000000 * 7)  /* 7, 14, 28, 56, 112, 112+112 us (441 us/dcol -> ~99 Hz) */
-#define TMR0_GS_MIN_TICKS   (FREQ_SYS / 1000000 * 4)  /* 4 us minimum sub-slot */
-#define TMR0_GS_SAG_K       (4)                       /* R_cathode_ballast / R_anode */
-#define GS_BCM_PASSES       (7)                       /* 6 planes with bit-5 split into two 112 us halves */
-
-typedef enum {
-    SW_STOPPED,
-    SW_RUNNING,
-} sw_state_t;
-
-static sw_state_t sw_state = SW_STOPPED;
-static uint32_t sw_centiseconds = 0;
+#ifdef __riscv
+#define TMR0_RESTART(end) do { \
+		R32_TMR0_CNT_END = (end); \
+		R8_TMR0_CTRL_MOD = RB_TMR_ALL_CLEAR; \
+		R8_TMR0_CTRL_MOD = RB_TMR_COUNT_EN; \
+	} while (0)
+#endif
 
 static tmosTaskID common_taskid = INVALID_TASK_ID ;
 
 volatile uint16_t fb[LED_COLS] = {0};
-volatile uint16_t fb_bcm[GS_BCM_PLANES - 1][LED_COLS] = {{0}};
-volatile uint16_t fb_next_planes[GS_BCM_PLANES][LED_COLS] = {{0}};
+volatile uint8_t grey_fb[2][LED_ROWS * LED_COLS] = {{0}};
+volatile uint8_t grey_front = 0;
 volatile uint8_t fb_grayscale = 0;
 volatile uint8_t gs_vsync_pending = 0;
+static uint32_t grey_pin[GREY_PINS][2], grey_mask[2];
 static volatile uint8_t gs_live_mode = 0;
 static volatile int8_t gs_notify_status = 0;
 static volatile uint8_t gs_decay_pending = 0;
@@ -118,19 +107,15 @@ static volatile uint8_t gs_decay_flags = 0;
 static volatile uint8_t gs_decay_on10 = 0;
 static volatile uint32_t gs_decay_max = 0;
 volatile int mode, is_play_sequentially = 1;
-static int clock_active = 0;
 
 static void mode_setup_normal();
 static void enter_animation_mode();
 static void menu_idle_start();
 static void menu_idle_stop();
 static void games_stop();
-static void disp_clock();
 static void disp_menu();
 static void menu_up();
 static void menu_down();
-static void enter_clock_submenu();
-static void disp_stopwatch();
 void return_to_menu();
 static void enter_games_submenu(void);
 static void enter_security_submenu();
@@ -312,17 +297,6 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		return events ^ BLE_NEXT_STEP;
 	}
 	
-	if (events & CLOCK_TICK) {
-		disp_clock();
-		return events ^ CLOCK_TICK;
-	}
-
-	if (events & STOPWATCH_TICK) {
-		sw_centiseconds++;
-		disp_stopwatch();
-		return events ^ STOPWATCH_TICK;
-	}
-
 	if (events & MENU_IDLE) {
 		enter_animation_mode();
 		return events ^ MENU_IDLE;
@@ -362,10 +336,6 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		tmos_stop_task(common_taskid, ANI_FLASH);
 		tmos_stop_task(common_taskid, BLE_NEXT_STEP);
 		tmos_stop_task(common_taskid, GS_NEXT_STEP);
-		tmos_stop_task(common_taskid, CLOCK_TICK);
-		tmos_stop_task(common_taskid, STOPWATCH_TICK);
-		sw_state = SW_STOPPED;
-		clock_active = 0;
 		gs_anim_stop();
 		mode = NORMAL;
 		btn_onOnePress(KEY1, NULL);
@@ -471,9 +441,6 @@ static void menu_idle_start()
 
 static void games_stop()
 {
-	game_stop();
-	flappy_stop();
-	pong_stop();
 	ble_link_stop();
 }
 
@@ -521,8 +488,8 @@ static void stop_all_animation()
 	gs_live_mode = 0;
 	fb_grayscale = 0;
 	memset(fb, 0, sizeof(fb));
-	memset((void *)fb_bcm, 0, sizeof(fb_bcm));
-	memset((void *)fb_next_planes, 0, sizeof(fb_next_planes));
+	memset((void *)grey_fb, 0, sizeof(grey_fb));
+	grey_front = 0;
 }
 
 int streaming_enabled;
@@ -624,40 +591,6 @@ static void disp_auth_code(uint16_t code)
 	fb_puts(buf, 4, 8, 2);   // centered on 44-col display, row 2
 }
 
-// The BLE stack runs on the RTC, setting it drops the connection. So the RTC is
-// left alone and the time of day is kept as an offset to it.
-static uint32_t clock_offset;
-
-static uint32_t rtc_seconds()
-{
-    uint16_t year, month, day, hour, minute, second;
-    RTC_GetTime(&year, &month, &day, &hour, &minute, &second);
-    return hour * 3600UL + minute * 60UL + second;
-}
-
-void clock_sync(uint8_t hour, uint8_t minute, uint8_t second)
-{
-    uint32_t now = (hour * 3600UL + minute * 60UL + second) % 86400;
-    clock_offset = (now + 86400 - rtc_seconds()) % 86400;
-}
-
-static void disp_clock()
-{
-    uint32_t t = (rtc_seconds() + clock_offset) % 86400;
-    uint16_t hour = t / 3600, minute = t % 3600 / 60;
-    memset(fb, 0, sizeof(fb));
-
-    char buf[6];
-    buf[0] = '0' + hour / 10;
-    buf[1] = '0' + hour % 10;
-    buf[2] = ':';
-    buf[3] = '0' + minute / 10;
-    buf[4] = '0' + minute % 10;
-    buf[5] = '\0';
-
-    fb_puts(buf, 5, 2, 2);
-}
-
 static void disp_menu()
 {
     memset(fb, 0, sizeof(fb));
@@ -729,9 +662,6 @@ static void menu_select(){
 		#endif
 			}
 			break;
-        case MENU_IDX_CLOCK:
-            enter_clock_submenu();
-            break;
         case MENU_IDX_GAMES:
             enter_games_submenu();
             break;
@@ -752,96 +682,6 @@ static void menu_select(){
             DelayMs(50);
             switch_off();
             break;
-    }
-}
-
-static void disp_stopwatch()
-{
-    uint32_t cs = sw_centiseconds;
-    uint32_t minutes = cs / 6000;
-    uint32_t seconds = (cs % 6000) / 100;
-    uint32_t centis  = cs % 100;
-
-    char buf[8];
-    buf[0] = '0' + minutes % 10;  // M:SS:cs - to be able to fit it on the badge at the usual font size 5x7
-    buf[1] = ':';
-    buf[2] = '0' + seconds / 10;
-    buf[3] = '0' + seconds % 10;
-    buf[4] = ':';
-    buf[5] = '0' + centis / 10;
-    buf[6] = '0' + centis % 10;
-    buf[7] = '\0';
-
-    memset(fb, 0, sizeof(fb));
-    fb_puts(buf, 7, 2, 2);  
-}
-
-static void sw_startstop()
-{
-    if (sw_state == SW_STOPPED) {
-        sw_state = SW_RUNNING;
-        tmos_start_reload_task(common_taskid, STOPWATCH_TICK, 10000 / 625);
-    } else {
-        sw_state = SW_STOPPED;
-        tmos_stop_task(common_taskid, STOPWATCH_TICK);
-    }
-}
-
-static void sw_reset()
-{
-    sw_centiseconds = 0;
-    disp_stopwatch();
-}
-
-static void sw_back()
-{
-    sw_state = SW_STOPPED;
-    tmos_stop_task(common_taskid, STOPWATCH_TICK);
-    enter_clock_submenu();
-}
-
-// Clock submenu: 0 = Time, 1 = Stopwatch
-static int clock_submenu_sel = 0;
-
-static void disp_clock_submenu()
-{
-    memset(fb, 0, sizeof(fb));
-    if (clock_submenu_sel == 0)
-        fb_putchar_small('>', 0, 0);
-    else
-        fb_putchar_small('>', 0, 6);
-
-    fb_puts_small("TIME", 4, 4, 0);
-    fb_puts_small("STOPWATCH", 9, 4, 6);
-    menu_idle_start();
-}
-
-static void clock_submenu_nav()
-{
-    clock_submenu_sel ^= 1;
-    disp_clock_submenu();
-}
-
-static void clock_submenu_select()
-{
-    menu_idle_stop();
-    if (clock_submenu_sel == 0) {
-        // Enter Time mode
-        clock_active = 1;
-        tmos_start_reload_task(common_taskid, CLOCK_TICK, 1000000 / 625);
-        btn_onOnePress(KEY1, NULL);
-        btn_onOnePress(KEY2, NULL);
-		btn_onLongPress(KEY1, NULL);
-        btn_onLongPress(KEY2, enter_clock_submenu);
-    } else {
-        // Enter Stopwatch mode
-        sw_state = SW_STOPPED;
-        sw_centiseconds = 0;
-        disp_stopwatch();
-        btn_onOnePress(KEY1, sw_startstop);
-        btn_onOnePress(KEY2, sw_reset);
-		btn_onLongPress(KEY1, NULL);
-        btn_onLongPress(KEY2, sw_back);
     }
 }
 
@@ -901,36 +741,14 @@ static void enter_security_submenu()
     disp_security_submenu();
 }
 
-static void enter_clock_submenu()
-{
-    clock_active = 0;
-    tmos_stop_task(common_taskid, CLOCK_TICK);
-    stop_all_animation();
-    clock_submenu_sel = 0;
-
-    btn_onOnePress(KEY1, clock_submenu_nav);
-    btn_onOnePress(KEY2, clock_submenu_nav);
-#if HW_KEY_COUNT == 4
-	btn_onLongPress(KEY1, NULL);
-    btn_onLongPress(KEY2, NULL);
-    auxbtn_onOnePress(KEY3, clock_submenu_select);
-    auxbtn_onOnePress(KEY4, return_to_menu);
-#else
-    btn_onLongPress(KEY1, clock_submenu_select);
-    btn_onLongPress(KEY2, badge_cfg.ble_always_on ? clock_submenu_select : return_to_menu);
-#endif
-
-    disp_clock_submenu();
-}
-
-// Games submenu: 0 = Snake, 1 = Flappy, 2 = Pong, 3 = Arc, 4 = Koi Pond, 5 = Optical
-#define GAMES_COUNT 6
+// Games submenu: 0 = Arc, 1 = Koi Pond, 2 = Optical
+#define GAMES_COUNT 3
 static int games_submenu_sel = 0;
 
 static void disp_games_submenu(void)
 {
     memset(fb, 0, sizeof(fb));
-    static const char *labels[] = { "SNAKE", "FLAPPY", "PONG", "ARC", "KOI POND", "OPTICAL" };
+    static const char *labels[] = { "ARC", "KOI POND", "OPTICAL" };
 
     int page  = games_submenu_sel / 2;
     int item0 = page * 2;
@@ -965,21 +783,12 @@ static void games_submenu_select(void)
 #endif
     switch (games_submenu_sel) {
         case 0:
-            game_start((uint16_t *)fb);
-            break;
-        case 1:
-            flappy_start((uint16_t *)fb);
-            break;
-        case 2:
-            pong_start((uint16_t *)fb);
-            break;
-        case 3:
             ble_link_start(BLELINK_ARC);
             break;
-        case 4:
+        case 1:
             ble_link_start(BLELINK_KOI);
             break;
-        case 5:
+        case 2:
             ble_link_start(BLELINK_OPTICAL);
             break;
     }
@@ -1009,10 +818,6 @@ void return_to_menu()
     charging_dismiss();
     games_stop();
     stop_all_animation();
-    tmos_stop_task(common_taskid, CLOCK_TICK);
-    tmos_stop_task(common_taskid, STOPWATCH_TICK);
-    sw_state = SW_STOPPED;
-    clock_active = 0;
 
     mode = MENU;
     btn_onOnePress(KEY1, menu_up);
@@ -1092,8 +897,8 @@ static void mode_setup_normal()
 		gs_vsync_pending = 0;
 		gs_live_mode = 0;
 		fb_grayscale = 0;
-		memset((void *)fb_bcm, 0, sizeof(fb_bcm));
-		memset((void *)fb_next_planes, 0, sizeof(fb_next_planes));
+		memset((void *)grey_fb, 0, sizeof(grey_fb));
+		grey_front = 0;
 		reload_bmlist();
 		start_normal_animation();
 	}
@@ -1104,8 +909,6 @@ static void enter_animation_mode()
 	mode = NORMAL;
 	streaming_enabled = 0;
 	games_stop();
-	tmos_stop_task(common_taskid, CLOCK_TICK);
-	tmos_stop_task(common_taskid, STOPWATCH_TICK);
 	btn_onOnePress(KEY1, NULL);
 	mode_setup_normal();
 }
@@ -1140,10 +943,6 @@ static void enter_charging_mode(void)
 	menu_idle_stop();
 	games_stop();
 	stop_all_animation();
-	tmos_stop_task(common_taskid, CLOCK_TICK);
-	tmos_stop_task(common_taskid, STOPWATCH_TICK);
-	sw_state = SW_STOPPED;
-	clock_active = 0;
 	mode = CHARGING;
 	btn_onOnePress(KEY1, charging_dismiss_to_normal);
 	btn_onOnePress(KEY2, charging_dismiss_to_normal);
@@ -1206,24 +1005,50 @@ void gs_vsync_latch(void)
 {
 	if (!gs_vsync_pending)
 		return;
-	for (int k = 0; k < LED_COLS; k++) {
-		fb[k] = fb_next_planes[0][k];
-		for (int p = 0; p < GS_BCM_PLANES - 1; p++)
-			fb_bcm[p][k] = fb_next_planes[p + 1][k];
-	}
+	grey_front ^= 1;
 	gs_vsync_pending = 0;
 }
 
 void gs_commit_packed_frame(const uint8_t *px)
 {
-	if (!fb_grayscale) {
-		gs_vsync_pending = 0;
-		gs_unpack_pixels_to_planes(px, fb, fb_bcm);
-		return;
-	}
+	uint8_t target = fb_grayscale ? (uint8_t)(grey_front ^ 1) : grey_front;
+	volatile uint8_t *dst = grey_fb[target];
 	gs_vsync_pending = 0;
-	gs_unpack_pixels_to_planes(px, fb_next_planes[0], &fb_next_planes[1]);
-	gs_vsync_pending = 1;
+	for (int i = 0; i < (LED_ROWS * LED_COLS) / 2; i++) {
+		uint8_t b = px[i];
+		dst[i * 2]     = gs4_to_64(b & 0x0Fu);
+		dst[i * 2 + 1] = gs4_to_64(b >> 4);
+	}
+	if (fb_grayscale)
+		gs_vsync_pending = 1;
+}
+
+void gs_commit_packed64_frame(const uint8_t *px)
+{
+	uint8_t target = fb_grayscale ? (uint8_t)(grey_front ^ 1) : grey_front;
+	volatile uint8_t *dst = grey_fb[target];
+	gs_vsync_pending = 0;
+	for (int i = 0; i < (LED_ROWS * LED_COLS) / 4; i++) {
+		const uint8_t *s = px + i * 3;
+		uint32_t v = (uint32_t)s[0] | ((uint32_t)s[1] << 8) | ((uint32_t)s[2] << 16);
+		dst[i * 4 + 0] = (uint8_t)(v & 0x3Fu);
+		dst[i * 4 + 1] = (uint8_t)((v >> 6) & 0x3Fu);
+		dst[i * 4 + 2] = (uint8_t)((v >> 12) & 0x3Fu);
+		dst[i * 4 + 3] = (uint8_t)((v >> 18) & 0x3Fu);
+	}
+	if (fb_grayscale)
+		gs_vsync_pending = 1;
+}
+
+void gs_commit_levels64(const uint8_t *levels)
+{
+	uint8_t target = fb_grayscale ? (uint8_t)(grey_front ^ 1) : grey_front;
+	volatile uint8_t *dst = grey_fb[target];
+	gs_vsync_pending = 0;
+	for (int i = 0; i < LED_ROWS * LED_COLS; i++)
+		dst[i] = (uint8_t)(levels[i] & 0x3Fu);
+	if (fb_grayscale)
+		gs_vsync_pending = 1;
 }
 
 void gs_live_frame_received(void)
@@ -1285,10 +1110,6 @@ void handle_after_rx()
     if (badge_cfg.reset_rx) {
         SYS_ResetExecute();
     } else {
-        tmos_stop_task(common_taskid, CLOCK_TICK);
-        tmos_stop_task(common_taskid, STOPWATCH_TICK);
-        sw_state = SW_STOPPED;
-        clock_active = 0;
         stop_all_animation();
         if (from_ble) {
             disp_ble_off();
@@ -1322,6 +1143,13 @@ int main()
 	usb_start();
 
 	led_init();
+	led_pin_masks(grey_pin);
+	grey_mask[0] = 0;
+	grey_mask[1] = 0;
+	for (int k = 0; k < GREY_PINS; k++) {
+		grey_mask[0] |= grey_pin[k][0];
+		grey_mask[1] |= grey_pin[k][1];
+	}
 	TMR0_TimerInit((FREQ_SYS / 2000) / 2);
 	TMR0_ITCfg(ENABLE, TMR0_3_IT_CYC_END);
 	PFIC_SetPriority(TMR0_IRQn, 0x00);
@@ -1362,9 +1190,6 @@ int main()
 #if HW_KEY_COUNT == 4
 	auxbtn_init_task();
 #endif
-	game_init();
-	flappy_init();
-	pong_init();
 	ble_link_init();
 	stop_all_animation();
 
@@ -1386,86 +1211,107 @@ __HIGH_CODE
 void TMR0_IRQHandler(void)
 {
 	static int i;
-	static uint8_t gs_dcol, gs_pass, was_gs, gs_off_sub;
-	static uint32_t gs_off_ticks;
-	static const uint8_t gs_pass_plane[GS_BCM_PASSES] = { 5, 0, 2, 4, 1, 5, 3 };
-	static const uint8_t gs_pass_shift[GS_BCM_PASSES] = { 4, 0, 2, 4, 1, 4, 3 };
+	static uint8_t grey_timer, gcol, gstep;
+#ifdef __riscv
+	static uint8_t lag = 60;       // counts from an interrupt to its port writes
+#endif
+	static grey_plan_t plan;
 	int state;
 
 	if (TMR0_GetITFlag(TMR0_3_IT_CYC_END)) {
 		TMR0_ClearITFlag(TMR0_3_IT_CYC_END);
 
 		if (fb_grayscale) {
-			if (gs_off_sub) {
-				leds_releaseall();
-				gs_off_sub = 0;
-				TMR0_TimerInit(gs_off_ticks);
-				return;
+#ifdef __riscv
+			/* 64-level calibrated progressive stacked PWM (greycal.h):
+			 * brightest LEDs of a column pair turn on first, dimmer ones join. */
+			uint32_t late;
+
+			if (!grey_timer) {     // first time: start with a dark pair
+				grey_timer = 1;
+				gcol = LED_COLS / 2 - 1;
+				gstep = plan.n = 0;
+				plan.rest = GREY_REST;
 			}
-
-			leds_releaseall();
-
-			if (gs_pass == 0 && gs_dcol == 0)
+			if (gstep < plan.n) {
+				uint32_t other_a = R32_PA_DIR & ~grey_mask[0], other_b = R32_PB_DIR & ~grey_mask[1];
+				uint32_t drv_a = R32_PA_PD_DRV & ~grey_mask[0], drv_b = R32_PB_PD_DRV & ~grey_mask[1];
+				uint32_t wait = 0;
+				do {
+					const grey_step_t *s = &plan.s[gstep++];
+					uint32_t a = s->a, b = s->b, time = s->time;
+					uint32_t sa = drv_a | (s->strong ? a : 0), sb = drv_b | (s->strong ? b : 0);
+					a |= other_a;
+					b |= other_b;
+					late = R32_TMR0_COUNT;
+					while (wait && R32_TMR0_COUNT < wait)
+						;
+					R32_PA_PD_DRV = sa;
+					R32_PB_PD_DRV = sb;
+					R32_PA_DIR = a;
+					R32_PB_DIR = b;
+					if (time >= GREY_SHORT) {
+						TMR0_RESTART(time - lag);
+						if (!wait && late < lag)
+							lag = late;
+						return;
+					}
+					TMR0_RESTART(0x3ffffff);
+					wait = time;
+				} while (gstep < plan.n);
+				while (R32_TMR0_COUNT < wait)
+					;
+			}
+			R32_PA_DIR &= ~grey_mask[0];   // all LEDs off
+			R32_PB_DIR &= ~grey_mask[1];
+			TMR0_RESTART(plan.rest);
+			gstep = 0;
+			if (++gcol >= LED_COLS / 2) {
+				gcol = 0;
 				gs_vsync_latch();
-
-			uint8_t dcol = gs_dcol;
-			uint8_t pass = gs_pass;
-			uint8_t plane = gs_pass_plane[pass];
-			int col = dcol << 1;
-			uint16_t out1, out2;
-			if (plane == 0) {
-				out1 = fb[col];
-				out2 = fb[col + 1];
-			} else {
-				out1 = fb_bcm[plane - 1][col];
-				out2 = fb_bcm[plane - 1][col + 1];
 			}
-			uint32_t phase_ticks = TMR0_GS_BASE_TICKS << gs_pass_shift[pass];
-
-			gs_dcol++;
-			if ((gs_dcol << 1) >= LED_COLS) {
-				gs_dcol = 0;
-				gs_pass++;
-				if (gs_pass >= GS_BCM_PASSES)
-					gs_pass = 0;
+			R32_PA_OUT = (R32_PA_OUT & ~grey_mask[0]) | grey_pin[gcol][0];
+			R32_PB_OUT = (R32_PB_OUT & ~grey_mask[1]) | grey_pin[gcol][1];
+			grey_plan(grey_fb[grey_front], LED_COLS, gcol, grey_pin, &plan);
+			return;
+#else
+			/* Simulator: exercise grey_plan() and latch pending frame at gcol=0 */
+			if (!grey_timer) {
+				grey_timer = 1;
+				gcol = 0;
+				gstep = 0;
 			}
-
-			if (out1 | out2) {
-				int n = led_write2dcol_gs(dcol, out1, out2);
-				uint32_t on_ticks = (phase_ticks * (uint32_t)(n + TMR0_GS_SAG_K))
-				                  / (uint32_t)(22 + TMR0_GS_SAG_K);
-				if (on_ticks < TMR0_GS_MIN_TICKS)
-					on_ticks = TMR0_GS_MIN_TICKS;
-				if (on_ticks + TMR0_GS_MIN_TICKS < phase_ticks) {
-					gs_off_ticks = phase_ticks - on_ticks;
-					gs_off_sub = 1;
-					TMR0_TimerInit(on_ticks);
-				} else {
-					TMR0_TimerInit(phase_ticks);
-				}
-			} else {
-				TMR0_TimerInit(phase_ticks);
-			}
-			was_gs = 1;
-		} else {
-			if (was_gs) {
-				was_gs = 0;
-				gs_dcol = 0;
-				gs_pass = 0;
-				gs_off_sub = 0;
-				TMR0_TimerInit(TMR0_1BIT_TICKS);
-			}
-
-			i++;
-			state = i&3;
-
-			if (state == 0) {
-				if ((i >> 1) >= LED_COLS)
-					i = 0;
-				led_write2dcol(i >> 2, fb[i >> 1], fb[(i >> 1) + 1]);
-			}
-			else if (state > (badge_cfg.led_brightness&3))
-				leds_releaseall();
+			if (gcol == 0)
+				gs_vsync_latch();
+			grey_plan(grey_fb[grey_front], LED_COLS, gcol, grey_pin, &plan);
+			if (++gcol >= LED_COLS / 2)
+				gcol = 0;
+			(void)gstep;
+			return;
+#endif
 		}
+		if (grey_timer) {
+			grey_timer = 0;
+			gcol = 0;
+			gstep = 0;
+			i = 0;
+			leds_releaseall();
+#ifdef __riscv
+			TMR0_RESTART(TMR0_1BIT_TICKS);
+#else
+			TMR0_TimerInit(TMR0_1BIT_TICKS);
+#endif
+		}
+
+		i++;
+		state = i&3;
+
+		if (state == 0) {
+			if ((i >> 1) >= LED_COLS)
+				i = 0;
+			led_write2dcol(i >> 2, fb[i >> 1], fb[(i >> 1) + 1]);
+		}
+		else if (state > (badge_cfg.led_brightness&3))
+			leds_releaseall();
 	}
 }

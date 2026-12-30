@@ -65,25 +65,21 @@ try:
 except AttributeError:
     RESAMPLE = Image.LANCZOS
 
-# 16-level LED matrix color palette (0..15) matching red SMD badge LEDs
-LED_COLORS = {
-    0:  "#1a0808",
-    1:  "#2b0c0b",
-    2:  "#3c100f",
-    3:  "#4d1412",
-    4:  "#5f1816",
-    5:  "#701c1a",
-    6:  "#81211d",
-    7:  "#922521",
-    8:  "#a32a24",
-    9:  "#b42f28",
-    10: "#c4342c",
-    11: "#d33930",
-    12: "#e03e33",
-    13: "#ec4336",
-    14: "#f64738",
-    15: "#ff4b3a",
-}
+# 64-level LED matrix color palette (0..63) matching red SMD badge LEDs
+def _build_led_colors() -> dict[int, str]:
+    r0, g0, b0 = 0x1A, 0x08, 0x08
+    r1, g1, b1 = 0xFF, 0x4B, 0x3A
+    colors: dict[int, str] = {}
+    for i in range(64):
+        t = i / 63.0
+        r = round(r0 + (r1 - r0) * t)
+        g = round(g0 + (g1 - g0) * t)
+        b = round(b0 + (b1 - b0) * t)
+        colors[i] = f"#{r:02x}{g:02x}{b:02x}"
+    return colors
+
+
+LED_COLORS = _build_led_colors()
 
 DEFAULT_BBOX = (0.05, 0.225, 0.95, 0.775)  # centered 4:1 box on 16:9 frame
 
@@ -132,19 +128,23 @@ def _nearest_index(val: float, palette: np.ndarray) -> int:
 
 
 def _quantize_dither(arr: np.ndarray, dither: str, levels_mode: str) -> np.ndarray:
-    """Quantize float32 [0, 1] array (11x44) into uint8 4-bit levels in 0..15."""
+    """Quantize float32 [0, 1] array (11x44) into uint8 6-bit levels in 0..63."""
     if levels_mode == "3":
         palette = np.array([0.0, 1.0 / 3.0, 1.0], dtype=np.float32)
-        level_map = np.array([0, 5, 15], dtype=np.uint8)
+        level_map = np.array([0, 21, 63], dtype=np.uint8)
         spread = 0.36
     elif levels_mode == "4":
         palette = np.array([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0], dtype=np.float32)
-        level_map = np.array([0, 5, 10, 15], dtype=np.uint8)
+        level_map = np.array([0, 21, 42, 63], dtype=np.uint8)
         spread = 1.0 / 3.0
-    else:
+    elif levels_mode == "16":
         palette = np.linspace(0.0, 1.0, 16, dtype=np.float32)
-        level_map = np.arange(16, dtype=np.uint8)
+        level_map = np.round(np.linspace(0, 63, 16)).astype(np.uint8)
         spread = 1.0 / 15.0
+    else:
+        palette = np.linspace(0.0, 1.0, 64, dtype=np.float32)
+        level_map = np.arange(64, dtype=np.uint8)
+        spread = 1.0 / 63.0
 
     if dither == "none":
         idx = np.argmin(np.abs(arr[:, :, None] - palette[None, None, :]), axis=2)
@@ -787,7 +787,7 @@ class BadgeStreamer:
             with self._lock:
                 self._snapshot_result = "Snapshot failed: badge not connected"
             return
-        payload = send_gif.build_g16a([(levels, 100)], 100)
+        payload = send_gif.build_g64a([(levels, 100)], 100)
         try:
             with self._ser_lock:
                 assert self._ser is not None
@@ -856,7 +856,7 @@ class BadgeStreamer:
                 time.sleep(0.02)
                 continue
 
-            pkt = send_gif.pack_live_frame(levels)
+            pkt = send_gif.pack_live_frame_64(levels)
             try:
                 with self._ser_lock:
                     assert self._ser is not None
@@ -923,7 +923,7 @@ class WebcamApp:
         self.var_stream = tk.BooleanVar(value=True)
         self.var_lock_aspect = tk.BooleanVar(value=True)
         self.var_dither = tk.StringVar(value=dither if dither in ("none", "bayer", "floyd", "atkinson") else "bayer")
-        self.var_levels = tk.StringVar(value="16")
+        self.var_levels = tk.StringVar(value="64")
         self.var_brightness = tk.DoubleVar(value=0.0)
         self.var_contrast = tk.DoubleVar(value=1.2)
         self.var_gamma = tk.DoubleVar(value=max(0.3, min(3.0, gamma)))
@@ -1279,7 +1279,7 @@ class WebcamApp:
         section("BRIGHTNESS LEVELS")
         lrow = tk.Frame(side, bg=panel)
         lrow.pack(fill="x")
-        for label, val in (("16-lvl", "16"), ("4-lvl", "4"), ("3-lvl", "3")):
+        for label, val in (("64-lvl", "64"), ("16-lvl", "16"), ("4-lvl", "4"), ("3-lvl", "3")):
             tk.Radiobutton(
                 lrow,
                 text=label,
@@ -1384,7 +1384,7 @@ class WebcamApp:
         self.var_edge.set(0.3)
         self.var_fps.set(30)
         self.var_dither.set("bayer")
-        self.var_levels.set("16")
+        self.var_levels.set("64")
         self.var_mirror.set(not self._is_video())
         self.var_autolevel.set(False)
         self.var_invert.set(False)

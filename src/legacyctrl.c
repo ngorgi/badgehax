@@ -133,8 +133,6 @@ int legacy_ble_rx(uint8_t *val, uint16_t len)
 	if (ret < 0)
 		return ret;
 	if (ret > 0) {
-		data_legacy_t *d = (data_legacy_t *)rx_buf;
-		clock_sync(d->timestamp[3], d->timestamp[4], d->timestamp[5]);
 		data_flatSave((uint8_t *)rx_buf, rx_total);
 		handle_after_rx();
 	}

@@ -8,8 +8,8 @@ BUILD = build
 SEED ?= 1
 ROUNDS ?= 5000
 
-FIRMWARE = main animation blelink bmlist button charging config data decaydiag flappy font font3x5 game \
-	gsanim legacyctrl ngctrl offlog pong power resource util xbm util/crc
+FIRMWARE = main animation blelink bmlist button charging config data decaydiag font font3x5 \
+	gsanim legacyctrl ngctrl offlog power resource util xbm util/crc
 SIMULATOR = hardware sim tests random
 
 CFLAGS = -std=gnu17 -g -O1

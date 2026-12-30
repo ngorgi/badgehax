@@ -94,9 +94,6 @@ src/font3x5.c \
 src/power.c \
 src/offlog.c \
 src/util.c \
-src/game.c \
-src/flappy.c \
-src/pong.c \
 src/blelink.c \
 src/decaydiag.c \
 src/charging.c \

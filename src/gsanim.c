@@ -8,45 +8,51 @@
 #include "gsanim.h"
 #include "leddrv.h"
 
-#define GS_ROW_BYTES (LED_COLS / 2) /* 22 bytes per row, 4bpp LSB-first nibbles */
-
-/* Gamma ~2.2 LUT mapping 4-bit brightness (0..15) to 6-bit linear BCM (0..63) */
-const uint8_t gs4_gamma_lut[16] = {
-	0, 1, 2, 3, 4, 6, 8, 11, 15, 19, 24, 30, 37, 45, 54, 63
-};
-
-/* Single 4-byte-aligned staging buffer for streaming flash writes & live RX */
-static uint32_t gs_page_buf[EEPROM_PAGE_SIZE / 4];
+/* Single 4-byte-aligned staging buffer for streaming flash writes & live RX.
+ * 384 bytes holds a full 367-byte G64F packet; flash writes still flush in 256 B pages. */
+static uint32_t gs_page_buf[384 / 4];
 static uint16_t gs_page_fill;
 static uint32_t gs_flash_off;
 static uint32_t gs_rx_pos;
 static uint32_t gs_rx_total;
 static uint8_t  gs_rx_active;
 static uint8_t  gs_rx_hdr_valid;
+static uint8_t  gs_rx_is64;
 static uint8_t  gs_live_active;
+static uint8_t  gs_live_is64;
 static uint16_t gs_live_fill;
-static uint8_t  gs_live_rx_px[GS_FRAME_BYTES];
+static uint8_t  gs_live_rx_px[GS64_FRAME_BYTES];
+static volatile uint8_t gs_live_rx_is64;
 static volatile uint8_t gs_live_unpack_pending;
 
 /* Playback state */
 static uint8_t  gs_playing;
+static uint8_t  gs_playing_is64;
 static uint16_t gs_frame_count;
 static uint16_t gs_default_delay;
 static uint16_t gs_frame_idx;
 
+/* Returns 0 = invalid, 1 = valid G16A (4bpp), 2 = valid G64A (6bpp). */
 static int gs_header_valid(const gs_anim_hdr_t *hdr)
 {
-	if (memcmp(hdr->magic, GS_ANIM_MAGIC, 4) != 0)
+	int is64;
+	if (memcmp(hdr->magic, GS_ANIM_MAGIC, 4) == 0)
+		is64 = 0;
+	else if (memcmp(hdr->magic, GS64_ANIM_MAGIC, 4) == 0)
+		is64 = 1;
+	else
 		return 0;
 	if (hdr->version != GS_ANIM_VERSION)
 		return 0;
-	if (hdr->frame_count == 0 || hdr->frame_count > GS_MAX_FRAMES)
+	uint16_t max_f = is64 ? (uint16_t)GS64_MAX_FRAMES : (uint16_t)GS_MAX_FRAMES;
+	uint32_t rec = is64 ? (uint32_t)GS64_FRAME_RECORD : (uint32_t)GS_FRAME_RECORD;
+	if (hdr->frame_count == 0 || hdr->frame_count > max_f)
 		return 0;
 	uint32_t expected = (uint32_t)sizeof(gs_anim_hdr_t)
-	                  + (uint32_t)hdr->frame_count * GS_FRAME_RECORD;
+	                  + (uint32_t)hdr->frame_count * rec;
 	if (hdr->total_bytes != expected || expected > GS_FLASH_MAX_BYTES)
 		return 0;
-	return 1;
+	return is64 ? 2 : 1;
 }
 
 static int gs_flush_page(void)
@@ -90,7 +96,9 @@ static void gs_rx_reset(void)
 	gs_rx_pos = 0;
 	gs_rx_total = 0;
 	gs_rx_hdr_valid = 0;
+	gs_rx_is64 = 0;
 	gs_live_active = 0;
+	gs_live_is64 = 0;
 	gs_live_fill = 0;
 	gs_rx_active = 1;
 }
@@ -99,7 +107,9 @@ void gs_rx_abort(void)
 {
 	gs_rx_active = 0;
 	gs_rx_hdr_valid = 0;
+	gs_rx_is64 = 0;
 	gs_live_active = 0;
+	gs_live_is64 = 0;
 	gs_live_fill = 0;
 	gs_page_fill = 0;
 	gs_flash_off = 0;
@@ -124,61 +134,26 @@ void gs_live_discard_pending(void)
 
 void gs_live_process_pending(void)
 {
-	uint8_t px[GS_FRAME_BYTES];
+	uint8_t px[GS64_FRAME_BYTES];
+	uint8_t is64;
 
 	while (gs_live_unpack_pending) {
 		PFIC_DisableIRQ(USB_IRQn);
-		memcpy(px, gs_live_rx_px, GS_FRAME_BYTES);
+		is64 = gs_live_rx_is64;
+		memcpy(px, gs_live_rx_px, is64 ? GS64_FRAME_BYTES : GS_FRAME_BYTES);
 		gs_live_unpack_pending = 0;
 		PFIC_EnableIRQ(USB_IRQn);
 
-		gs_commit_packed_frame(px);
+		if (is64)
+			gs_commit_packed64_frame(px);
+		else
+			gs_commit_packed_frame(px);
 	}
 }
 
-void gs_unpack_pixels_to_planes(const uint8_t *px,
-                                volatile uint16_t *p0,
-                                volatile uint16_t p_hi[GS_BCM_PLANES - 1][LED_COLS])
+static int gs_live_prefix_ok(const uint8_t *b, uint16_t n)
 {
-	for (int x = 0; x < LED_COLS; x++) {
-		p0[x] = 0;
-		p_hi[0][x] = 0;
-		p_hi[1][x] = 0;
-		p_hi[2][x] = 0;
-		p_hi[3][x] = 0;
-		p_hi[4][x] = 0;
-	}
-
-	for (int y = 0; y < LED_ROWS; y++) {
-		const uint8_t *row = px + y * GS_ROW_BYTES;
-		uint16_t ymask = (uint16_t)(1u << y);
-		for (int x = 0; x < LED_COLS; x += 2) {
-			uint8_t byte = row[x >> 1];
-			if (!byte)
-				continue;
-			uint8_t lo = byte & 0x0F;
-			if (lo) {
-				uint8_t b = gs4_gamma_lut[lo];
-				if (b & 1u)  p0[x]      |= ymask;
-				if (b & 2u)  p_hi[0][x] |= ymask;
-				if (b & 4u)  p_hi[1][x] |= ymask;
-				if (b & 8u)  p_hi[2][x] |= ymask;
-				if (b & 16u) p_hi[3][x] |= ymask;
-				if (b & 32u) p_hi[4][x] |= ymask;
-			}
-			uint8_t hi = byte >> 4;
-			if (hi) {
-				uint8_t b = gs4_gamma_lut[hi];
-				int x1 = x + 1;
-				if (b & 1u)  p0[x1]      |= ymask;
-				if (b & 2u)  p_hi[0][x1] |= ymask;
-				if (b & 4u)  p_hi[1][x1] |= ymask;
-				if (b & 8u)  p_hi[2][x1] |= ymask;
-				if (b & 16u) p_hi[3][x1] |= ymask;
-				if (b & 32u) p_hi[4][x1] |= ymask;
-			}
-		}
-	}
+	return memcmp(b, GS_LIVE_MAGIC, n) == 0 || memcmp(b, GS64_LIVE_MAGIC, n) == 0;
 }
 
 int gs_rx_feed(const uint8_t *buf, uint16_t len)
@@ -189,7 +164,7 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 	if (len == 0)
 		return (gs_rx_active || gs_live_active) ? 2 : 0;
 
-	/* Allow a new G16A upload to cleanly take over from a stalled live stream */
+	/* Allow a new G16A/G64A upload to cleanly take over from a stalled live stream */
 	if (gs_live_active && len >= sizeof(gs_anim_hdr_t)) {
 		gs_anim_hdr_t maybe;
 		memcpy(&maybe, buf, sizeof(maybe));
@@ -197,36 +172,60 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 			gs_rx_reset();
 	}
 
-	/* Handle RAM-only live G16F frames (split or coalesced across USB packets) */
-	if (gs_live_active || (!gs_rx_active && len >= 4 && memcmp(buf, GS_LIVE_MAGIC, 4) == 0)) {
+	/* Handle RAM-only live G16F/G64F frames (split or coalesced across USB packets) */
+	if (gs_live_active || (!gs_rx_active && len >= 4 && gs_live_prefix_ok(buf, 4))) {
 		while (len > 0) {
 			if (!gs_live_active) {
 				if (len < 4) {
-					if (memcmp(buf, GS_LIVE_MAGIC, len) == 0) {
+					if (gs_live_prefix_ok(buf, len)) {
 						memcpy(pb, buf, len);
 						gs_live_fill = len;
 						gs_live_active = 1;
+						gs_live_is64 = 0;
 					}
 					break;
 				}
-				if (memcmp(buf, GS_LIVE_MAGIC, 4) != 0)
+				if (!gs_live_prefix_ok(buf, 4))
 					break;
 				gs_live_active = 1;
+				gs_live_is64 = (memcmp(buf, GS64_LIVE_MAGIC, 4) == 0) ? 1u : 0u;
 				gs_live_fill = 0;
 			}
 
-			uint16_t need = GS_LIVE_PACKET_SIZE - gs_live_fill;
+			if (gs_live_fill < 4) {
+				uint16_t need4 = (uint16_t)(4 - gs_live_fill);
+				uint16_t take4 = len < need4 ? len : need4;
+				memcpy(pb + gs_live_fill, buf, take4);
+				gs_live_fill += take4;
+				buf += take4;
+				len -= take4;
+				if (gs_live_fill < 4)
+					break;
+				if (!gs_live_prefix_ok(pb, 4)) {
+					gs_live_fill = 0;
+					gs_live_active = 0;
+					gs_live_is64 = 0;
+					continue;
+				}
+				gs_live_is64 = (memcmp(pb, GS64_LIVE_MAGIC, 4) == 0) ? 1u : 0u;
+			}
+
+			uint16_t pkt_sz = gs_live_is64 ? GS64_LIVE_PACKET_SIZE : GS_LIVE_PACKET_SIZE;
+			uint16_t px_sz = gs_live_is64 ? GS64_FRAME_BYTES : GS_FRAME_BYTES;
+			uint16_t need = (uint16_t)(pkt_sz - gs_live_fill);
 			uint16_t take = len < need ? len : need;
 			memcpy(pb + gs_live_fill, buf, take);
 			gs_live_fill += take;
 			buf += take;
 			len -= take;
 
-			if (gs_live_fill == GS_LIVE_PACKET_SIZE) {
-				memcpy(gs_live_rx_px, pb + 4, GS_FRAME_BYTES);
+			if (gs_live_fill == pkt_sz) {
+				memcpy(gs_live_rx_px, pb + 4, px_sz);
+				gs_live_rx_is64 = gs_live_is64;
 				gs_live_unpack_pending = 1;
 				gs_live_fill = 0;
 				gs_live_active = 0;
+				gs_live_is64 = 0;
 				got_live = 1;
 			}
 		}
@@ -234,7 +233,7 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 	}
 
 	if (!gs_rx_active) {
-		if (len < 4 || memcmp(buf, GS_ANIM_MAGIC, 4) != 0)
+		if (len < 4 || (memcmp(buf, GS_ANIM_MAGIC, 4) != 0 && memcmp(buf, GS64_ANIM_MAGIC, 4) != 0))
 			return 0;
 		gs_rx_reset();
 	} else if (len >= sizeof(gs_anim_hdr_t)) {
@@ -263,10 +262,12 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 		if (!gs_rx_hdr_valid && gs_rx_pos >= sizeof(gs_anim_hdr_t)) {
 			gs_anim_hdr_t hdr;
 			memcpy(&hdr, pb, sizeof(hdr));
-			if (!gs_header_valid(&hdr)) {
+			int hv = gs_header_valid(&hdr);
+			if (!hv) {
 				gs_rx_abort();
 				return -1;
 			}
+			gs_rx_is64 = (hv == 2) ? 1u : 0u;
 			gs_rx_total = hdr.total_bytes;
 			gs_rx_hdr_valid = 1;
 			if (gs_rx_pos > gs_rx_total) {
@@ -285,7 +286,7 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 			/* Atomically commit magic bytes at flash offset 0 */
 			uint32_t magic;
 			uint32_t irqs;
-			memcpy(&magic, GS_ANIM_MAGIC, 4);
+			memcpy(&magic, gs_rx_is64 ? GS64_ANIM_MAGIC : GS_ANIM_MAGIC, 4);
 			SYS_DisableAllIrq(&irqs);
 			leds_releaseall();
 			int werr = EEPROM_WRITE(0, &magic, 4);
@@ -327,11 +328,13 @@ int gs_anim_load(void)
 	}
 
 	memcpy(&hdr, raw, sizeof(hdr));
-	if (!gs_header_valid(&hdr)) {
+	int hv = gs_header_valid(&hdr);
+	if (!hv) {
 		gs_playing = 0;
 		return 0;
 	}
 
+	gs_playing_is64 = (hv == 2) ? 1u : 0u;
 	gs_frame_count = hdr.frame_count;
 	gs_default_delay = hdr.default_delay;
 	gs_frame_idx = 0;
@@ -359,14 +362,15 @@ uint16_t gs_anim_step(void)
 	if (!gs_playing || gs_frame_count == 0)
 		return 100;
 
+	uint32_t rec_sz = gs_playing_is64 ? (uint32_t)GS64_FRAME_RECORD : (uint32_t)GS_FRAME_RECORD;
 	uint32_t off = (uint32_t)sizeof(gs_anim_hdr_t)
-	             + (uint32_t)gs_frame_idx * GS_FRAME_RECORD;
-	uint32_t raw[(GS_FRAME_RECORD + 3) / 4];
+	             + (uint32_t)gs_frame_idx * rec_sz;
+	uint32_t raw[(GS64_FRAME_RECORD + 3) / 4];
 	uint32_t irqs;
 
 	SYS_DisableAllIrq(&irqs);
 	leds_releaseall();
-	int r = EEPROM_READ(off, raw, GS_FRAME_RECORD);
+	int r = EEPROM_READ(off, raw, (uint16_t)rec_sz);
 	SYS_RecoverIrq(irqs);
 
 	if (r)
@@ -381,7 +385,10 @@ uint16_t gs_anim_step(void)
 	else if (delay > GS_MAX_DELAY_MS)
 		delay = GS_MAX_DELAY_MS;
 
-	gs_commit_packed_frame(p + 2);
+	if (gs_playing_is64)
+		gs_commit_packed64_frame(p + 2);
+	else
+		gs_commit_packed_frame(p + 2);
 
 	gs_frame_idx++;
 	if (gs_frame_idx >= gs_frame_count)

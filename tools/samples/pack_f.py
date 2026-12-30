@@ -76,13 +76,13 @@ def _quantize16(
             if v <= 0.0:
                 continue
             if v >= 1.0:
-                row_i[x] = 15
+                row_i[x] = 63
             else:
                 if gamma != 1.0:
                     v = v ** gamma
-                q = int(round(v * 15.0))
-                if q > 15:
-                    q = 15
+                q = int(round(v * 63.0))
+                if q > 63:
+                    q = 63
                 elif q < 0:
                     q = 0
                 row_i[x] = q

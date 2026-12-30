@@ -217,46 +217,14 @@ void led_write2dcol(int dcol, uint16_t col1_val, uint16_t col2_val)
 	led_write2dcol_raw(dcol, combine_cols(col1_val, col2_val));
 }
 
-/* Grayscale column driver: always 20 mA on the single common anode and 5 mA
- * ballast on every active cathode (eliminates the on_count > 5 drive cliff).
- * Returns the number of lit LEDs in this double-column (0..22). */
-__HIGH_CODE
-int led_write2dcol_gs(int dcol, uint16_t col1_val, uint16_t col2_val)
+/* The 23 LED pins as masks for port A and B, for the 64-level grey display,
+ * which writes the ports itself (greycal.h). */
+void led_pin_masks(uint32_t pin[][2])
 {
-	if (dcol == 0) {
-		uint16_t b1 = col1_val & 0x01;
-		uint16_t b2 = col2_val & 0x01;
-		col1_val = (col1_val & 0xFFFE) | b2;
-		col2_val = (col2_val & 0xFFFE) | b1;
-	}
-	uint32_t val = combine_cols(col1_val, col2_val);
-	uint32_t out_A = 0, dir_A = 0;
-	uint32_t out_B = 0, dir_B = 0;
-
-	if (led_pins[dcol].bank == &g_PinBanks.A) {
-		dir_A |= led_pins[dcol].pin_mask;
-		out_A |= led_pins[dcol].pin_mask;
-	} else {
-		dir_B |= led_pins[dcol].pin_mask;
-		out_B |= led_pins[dcol].pin_mask;
-	}
-
-	int on_count = 0;
 	for (int i = 0; i < LED_PINCOUNT; i++) {
-		if (i == dcol) continue;
-		if (val & 0x01) {
-			on_count++;
-			if (led_pins[i].bank == &g_PinBanks.A)
-				dir_A |= led_pins[i].pin_mask;
-			else
-				dir_B |= led_pins[i].pin_mask;
-		}
-		val >>= 1;
+		pin[i][0] = led_pins[i].bank == &g_PinBanks.A ? led_pins[i].pin_mask : 0;
+		pin[i][1] = led_pins[i].bank == &g_PinBanks.B ? led_pins[i].pin_mask : 0;
 	}
-
-	/* drv = out: ONLY the anode gets 20 mA, cathodes stay at 5 mA ballast */
-	led_apply_bank_states_drv(out_A, dir_A, out_A, out_B, dir_B, out_B);
-	return on_count;
 }
 
 void led_write2row_raw(int row, int which_half, uint32_t val)

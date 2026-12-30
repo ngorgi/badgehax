@@ -16,9 +16,10 @@
 #include "heap.h"
 
 /* From main.c of the firmware */
-enum { MENU, NORMAL, DOWNLOAD, CLOCK, GAME, CHARGING, POWER_OFF };
+enum { MENU, NORMAL, DOWNLOAD, GAME, CHARGING, POWER_OFF };
 extern volatile uint16_t fb[LED_COLS];
-extern volatile uint16_t fb_bcm[GS_BCM_PLANES - 1][LED_COLS];
+extern volatile uint8_t grey_fb[2][LED_ROWS * LED_COLS];
+extern volatile uint8_t grey_front;
 extern volatile uint8_t fb_grayscale;
 extern volatile uint8_t gs_vsync_pending;
 extern volatile int mode;

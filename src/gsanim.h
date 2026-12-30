@@ -7,6 +7,8 @@
 
 #define GS_ANIM_MAGIC       "G16A"
 #define GS_LIVE_MAGIC       "G16F"
+#define GS64_ANIM_MAGIC     "G64A"
+#define GS64_LIVE_MAGIC     "G64F"
 #define GS_BOOT_MAGIC       "G16BOOT!"
 #define GS_BOOT_MAGIC_LEN   (8)
 #define GS_STAT_MAGIC       "G16STAT?"
@@ -14,12 +16,15 @@
 #define GS_DECAY_MAGIC      "G16D"
 #define GS_DECAY_REQ_LEN    (10)
 #define GS_ANIM_VERSION     (1)
-#define GS_BCM_PLANES       (6)                           /* 6-bit linear BCM (0..63) */
 #define GS_FRAME_BYTES      (LED_COLS * LED_ROWS * 4 / 8) /* 242 bytes, 4bpp packed */
 #define GS_FRAME_RECORD     (2 + GS_FRAME_BYTES)          /* 2-byte LE delay_ms + pixels */
 #define GS_LIVE_PACKET_SIZE (4 + GS_FRAME_BYTES)          /* "G16F" + 242-byte 4bpp frame */
+#define GS64_FRAME_BYTES      (LED_COLS * LED_ROWS * 6 / 8) /* 363 bytes, 6bpp packed */
+#define GS64_FRAME_RECORD     (2 + GS64_FRAME_BYTES)        /* 2-byte LE delay_ms + pixels */
+#define GS64_LIVE_PACKET_SIZE (4 + GS64_FRAME_BYTES)        /* "G64F" + 363-byte 6bpp frame */
 #define GS_FLASH_MAX_BYTES  (0x7C00)                      /* strictly below offlog @ 0x7C00 */
 #define GS_MAX_FRAMES       ((GS_FLASH_MAX_BYTES - sizeof(gs_anim_hdr_t)) / GS_FRAME_RECORD)
+#define GS64_MAX_FRAMES     ((GS_FLASH_MAX_BYTES - sizeof(gs_anim_hdr_t)) / GS64_FRAME_RECORD)
 
 #define GS_MIN_DELAY_MS     (17)                          /* ~58.8 FPS */
 #define GS_MAX_DELAY_MS     (10000)
@@ -34,7 +39,11 @@ typedef struct {
 	uint32_t total_bytes;   /* sizeof(gs_anim_hdr_t) + frame_count * GS_FRAME_RECORD */
 } __attribute__((packed)) gs_anim_hdr_t;
 
-extern const uint8_t gs4_gamma_lut[16];
+/* Map 4-bit brightness (0..15) evenly onto perceptual 64-level scale (0..63) */
+static inline uint8_t gs4_to_64(uint8_t v4)
+{
+	return (uint8_t)(((uint16_t)(v4 & 0x0Fu) * 63u + 7u) / 15u);
+}
 
 /* Streaming RX over USB.
  * Returns:
@@ -53,13 +62,10 @@ void gs_rx_abort(void);
 void gs_live_process_pending(void);
 void gs_live_discard_pending(void);
 
-/* Unpack 242-byte row-major 4bpp pixels into gamma-corrected 6-bit BCM planes. */
-void gs_unpack_pixels_to_planes(const uint8_t *px,
-                                volatile uint16_t *p0,
-                                volatile uint16_t p_hi[GS_BCM_PLANES - 1][LED_COLS]);
-
-/* Implemented in main.c: unpacks directly into active or vsync shadow planes. */
-void gs_commit_packed_frame(const uint8_t *px);
+/* Implemented in main.c: unpacks into active or vsync back buffer. */
+void gs_commit_packed_frame(const uint8_t *px);   /* 242-byte 4bpp */
+void gs_commit_packed64_frame(const uint8_t *px); /* 363-byte 6bpp */
+void gs_commit_levels64(const uint8_t *levels);   /* 484-byte raw 0..63 */
 
 /* Implemented in main.c: schedules software jump to USB ISP bootloader. */
 void gs_request_bootloader(void);
