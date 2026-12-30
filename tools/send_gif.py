@@ -344,6 +344,12 @@ def parse_args() -> argparse.Namespace:
         help="Launch interactive GUI to crop and stream your webcam live to the badge (G16F)",
     )
     p.add_argument(
+        "--video",
+        type=Path,
+        default=None,
+        help="Launch interactive GUI to crop, tune, and stream an arbitrary video file live to the badge (G16F)",
+    )
+    p.add_argument(
         "--camera",
         default="/dev/video0",
         help="V4L2 webcam device path for --webcam (default: /dev/video0)",
@@ -397,11 +403,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    if args.webcam:
+    if args.webcam or args.video is not None:
+        if args.video is not None and not args.video.is_file():
+            print(f"Error: video file not found: {args.video}", file=sys.stderr)
+            return 2
         import webcam_gui
 
         return webcam_gui.run_gui(
             camera=args.camera,
+            video=args.video,
             port=args.port,
             dither=args.dither or "bayer",
             gamma=args.gamma,
@@ -413,7 +423,7 @@ def main() -> int:
         args.dither = "none"
 
     if args.gif is None:
-        print("Error: specify a GIF path or pass --webcam.", file=sys.stderr)
+        print("Error: specify a GIF path, --video PATH, or --webcam.", file=sys.stderr)
         return 2
     if not args.gif.is_file():
         print(f"Error: file not found: {args.gif}", file=sys.stderr)

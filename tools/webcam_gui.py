@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""Interactive webcam-to-Badge-Magic live streamer GUI.
+"""Interactive webcam & video-to-Badge-Magic live streamer GUI.
 
-Captures live video via ffmpeg (V4L2), lets you draw/drag/resize a bounding box,
-tune brightness/contrast/gamma/edge-boost/auto-level/dithering, preview the exact
-44x11 red LED matrix output, and stream RAM-only GM4F frames over USB serial.
+Captures live video via ffmpeg (V4L2 webcam or arbitrary video files), lets you
+draw/drag/resize a bounding box, tune brightness/contrast/gamma/edge-boost/
+auto-level/dithering, preview the exact 44x11 red LED matrix output, and stream
+RAM-only G16F frames over USB serial.
 
 Can be launched directly or via:
     tools/send_gif.py --webcam
+    tools/send_gif.py --video path/to/video.mp4
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
+from tkinter import filedialog
 from typing import Any
 
 import numpy as np
@@ -370,8 +375,326 @@ class WebcamCapture:
                 pass
 
 
+class VideoFileCapture:
+    """Background ffmpeg video file decoder with real-time pacing, seeking, and looping."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        width: int = CAM_W,
+        height: int = CAM_H,
+        loop: bool = True,
+    ):
+        self.path = Path(path)
+        self.width = width
+        self.height = height
+        self.loop = loop
+        self.speed = 1.0
+        self.paused = False
+        self.position_s = 0.0
+        self.duration_s = 0.0
+        self.source_fps = 30.0
+        self.error: str | None = None
+
+        self._frame: np.ndarray | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._seek_req: float | None = None
+        self._at_eof = False
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._thread: threading.Thread | None = None
+
+        self._probe()
+
+    def _probe(self) -> None:
+        if not self.path.is_file():
+            self.error = f"Video file not found: {self.path}"
+            return
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,r_frame_rate,avg_frame_rate:format=duration",
+            "-of",
+            "json",
+            str(self.path),
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+            if res.returncode != 0:
+                return
+            info = json.loads(res.stdout or "{}")
+            fmt = info.get("format") or {}
+            dur = fmt.get("duration")
+            if dur is not None:
+                try:
+                    self.duration_s = max(0.0, float(dur))
+                except (TypeError, ValueError):
+                    pass
+            streams = info.get("streams") or []
+            if streams:
+                st = streams[0]
+                for key in ("avg_frame_rate", "r_frame_rate"):
+                    rate = st.get(key)
+                    if isinstance(rate, str) and "/" in rate:
+                        num_s, den_s = rate.split("/", 1)
+                        try:
+                            num, den = float(num_s), float(den_s)
+                            if den > 0 and num > 0:
+                                fps = num / den
+                                if 1.0 <= fps <= 120.0:
+                                    self.source_fps = fps
+                                    break
+                        except ValueError:
+                            pass
+        except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+            pass
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._wake.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _terminate_proc(self) -> None:
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        self._proc = None
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        self._terminate_proc()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def get_frame(self) -> np.ndarray | None:
+        with self._lock:
+            return self._frame
+
+    def seek(self, seconds: float) -> None:
+        if self.duration_s > 0.0:
+            target = max(0.0, min(self.duration_s, float(seconds)))
+        else:
+            target = max(0.0, float(seconds))
+        with self._lock:
+            self._seek_req = target
+            self.position_s = target
+            self._at_eof = False
+        self._wake.set()
+        self._terminate_proc()
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            self.paused = bool(paused)
+            if not self.paused and self._at_eof:
+                self._seek_req = 0.0
+                self.position_s = 0.0
+                self._at_eof = False
+        self._wake.set()
+
+    def toggle_paused(self) -> bool:
+        with self._lock:
+            new_state = not self.paused
+            self.paused = new_state
+            if not new_state and self._at_eof:
+                self._seek_req = 0.0
+                self.position_s = 0.0
+                self._at_eof = False
+        self._wake.set()
+        return new_state
+
+    def _spawn(self, start_s: float) -> subprocess.Popen[bytes]:
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+        ]
+        if start_s > 0.0:
+            cmd += ["-ss", f"{start_s:.3f}"]
+        cmd += [
+            "-i",
+            str(self.path),
+            "-vf",
+            (
+                f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
+                f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:black"
+            ),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ]
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+
+    def _read_exact(self, pipe: Any, n: int) -> bytes | None:
+        chunks = []
+        got = 0
+        while got < n and not self._stop.is_set():
+            data = pipe.read(n - got)
+            if not data:
+                return None
+            chunks.append(data)
+            got += len(data)
+        return b"".join(chunks) if got == n else None
+
+    def _run(self) -> None:
+        frame_bytes = self.width * self.height * 3
+        start_s = 0.0
+        while not self._stop.is_set():
+            with self._lock:
+                if self._seek_req is not None:
+                    start_s = self._seek_req
+                    self._seek_req = None
+            self._wake.clear()
+
+            try:
+                proc = self._spawn(start_s)
+            except FileNotFoundError:
+                self.error = "ffmpeg not found in PATH"
+                return
+            self._proc = proc
+
+            first = self._read_exact(proc.stdout, frame_bytes)
+            if self._stop.is_set():
+                self._terminate_proc()
+                return
+            with self._lock:
+                has_seek = self._seek_req is not None
+            if has_seek:
+                self._terminate_proc()
+                continue
+
+            if first is None:
+                stderr = (proc.stderr.read() or b"").decode("utf-8", errors="replace").strip()
+                self._terminate_proc()
+                # If we seeked past the last decodable frame, clamp back cleanly
+                if start_s > 0.0 and not stderr:
+                    self.error = None
+                    with self._lock:
+                        self._at_eof = True
+                        if self.loop:
+                            start_s = 0.0
+                            continue
+                        self.paused = True
+                        if self.duration_s > 0.0:
+                            self.position_s = self.duration_s
+                    while not self._stop.is_set():
+                        self._wake.wait(0.1)
+                        with self._lock:
+                            if self._seek_req is not None or not self.paused:
+                                break
+                    continue
+                self.error = stderr or f"Could not decode video: {self.path}"
+                return
+
+            self.error = None
+            with self._lock:
+                self._frame = np.frombuffer(first, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
+                self.position_s = start_s
+                self._at_eof = False
+
+            frame_idx = 0
+            next_t = time.monotonic()
+            restarted = False
+            while not self._stop.is_set():
+                with self._lock:
+                    if self._seek_req is not None:
+                        restarted = True
+                        break
+                    paused = self.paused
+                    speed = max(0.25, min(2.0, float(self.speed)))
+
+                if paused:
+                    self._wake.wait(0.05)
+                    self._wake.clear()
+                    next_t = time.monotonic()
+                    continue
+
+                period = 1.0 / max(0.5, self.source_fps * speed)
+                next_t += period
+                sleep_s = next_t - time.monotonic()
+                if sleep_s > 0:
+                    if self._wake.wait(sleep_s):
+                        self._wake.clear()
+                        next_t = time.monotonic()
+                        continue
+                elif sleep_s < -0.25:
+                    next_t = time.monotonic()
+
+                raw = self._read_exact(proc.stdout, frame_bytes)
+                if self._stop.is_set():
+                    break
+                with self._lock:
+                    if self._seek_req is not None:
+                        restarted = True
+                        break
+                if raw is None:
+                    break
+
+                frame_idx += 1
+                arr = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
+                with self._lock:
+                    self._frame = arr
+                    self.position_s = start_s + frame_idx / self.source_fps
+                    if self.duration_s > 0.0 and self.position_s > self.duration_s:
+                        self.position_s = self.duration_s
+
+            self._terminate_proc()
+            if self._stop.is_set():
+                return
+            if restarted:
+                continue
+
+            # EOF reached naturally
+            with self._lock:
+                should_loop = self.loop
+            if should_loop:
+                start_s = 0.0
+                continue
+
+            with self._lock:
+                self._at_eof = True
+                self.paused = True
+                if self.duration_s > 0.0:
+                    self.position_s = self.duration_s
+            while not self._stop.is_set():
+                self._wake.wait(0.1)
+                self._wake.clear()
+                with self._lock:
+                    if self._seek_req is not None:
+                        break
+                    if not self.paused:
+                        break
+            start_s = 0.0
+
+
+def _fmt_time(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h:d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
 class BadgeStreamer:
-    """Background USB CDC sender streaming 125-byte GM4F packets."""
+    """Background USB CDC sender streaming 246-byte G16F packets."""
 
     def __init__(self, port: str | None = None):
         self.requested_port = port
@@ -565,12 +888,13 @@ class BadgeStreamer:
 
 
 class WebcamApp:
-    """Dark-themed tkinter GUI for live webcam-to-badge streaming."""
+    """Dark-themed tkinter GUI for live webcam & video-to-badge streaming."""
 
     def __init__(
         self,
         root: tk.Tk,
         camera: str = "/dev/video0",
+        video: str | Path | None = None,
         port: str | None = None,
         dither: str = "bayer",
         gamma: float = 1.0,
@@ -579,11 +903,11 @@ class WebcamApp:
         start_hardware: bool = True,
     ):
         self.root = root
-        self.root.title("Badge Magic — Webcam Live Streamer")
         self.root.configure(bg="#18181c")
         self.root.resizable(False, False)
 
         self.camera = camera
+        self.video_path: Path | None = Path(video) if video is not None else None
         self.start_hardware = start_hardware
         self.bbox = DEFAULT_BBOX
         self.drag_mode: str | None = None
@@ -592,6 +916,8 @@ class WebcamApp:
         self._cam_photo: ImageTk.PhotoImage | None = None
         self._last_grid: np.ndarray = np.zeros((ROWS, COLS), dtype=np.uint8)
         self._led_items: list[list[int]] = []
+        self._seeking = False
+        self._ignore_seek_cb = False
 
         # Tk variables
         self.var_stream = tk.BooleanVar(value=True)
@@ -603,17 +929,25 @@ class WebcamApp:
         self.var_gamma = tk.DoubleVar(value=max(0.3, min(3.0, gamma)))
         self.var_edge = tk.DoubleVar(value=0.3)
         self.var_fps = tk.IntVar(value=max(5, min(58, int(round(fps)))))
-        self.var_mirror = tk.BooleanVar(value=True)
+        self.var_mirror = tk.BooleanVar(value=self.video_path is None)
         self.var_autolevel = tk.BooleanVar(value=False)
         self.var_invert = tk.BooleanVar(value=invert)
         self.var_status = tk.StringVar(value="Initializing...")
         self.var_fps_readout = tk.StringVar(value="0.0 FPS")
         self.var_toast = tk.StringVar(value="")
+        self.var_source_label = tk.StringVar(value="")
+        self.var_loop = tk.BooleanVar(value=True)
+        self.var_speed = tk.DoubleVar(value=1.0)
+        self.var_speed_label = tk.StringVar(value="1.00×")
+        self.var_time = tk.StringVar(value="00:00 / 00:00")
+        self.var_play_btn = tk.StringVar(value="Pause")
 
-        self.capture = WebcamCapture(device=camera)
+        self.capture: WebcamCapture | VideoFileCapture = self._make_capture(self.video_path)
         self.streamer = BadgeStreamer(port=port)
 
         self._build_ui()
+        self._sync_source_ui()
+        self.root.bind("<space>", self._on_space)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         if self.start_hardware:
@@ -622,6 +956,47 @@ class WebcamApp:
             self.streamer.start()
 
         self._tick()
+
+    def _make_capture(self, video_path: Path | None) -> WebcamCapture | VideoFileCapture:
+        if video_path is not None:
+            return VideoFileCapture(video_path, loop=self.var_loop.get())
+        return WebcamCapture(device=self.camera)
+
+    def _is_video(self) -> bool:
+        return isinstance(self.capture, VideoFileCapture)
+
+    def _sync_source_ui(self) -> None:
+        if isinstance(self.capture, VideoFileCapture):
+            name = self.capture.path.name
+            self.root.title(f"Badge Magic — Video Streamer ({name})")
+            self.var_source_label.set(
+                f"Video ({name}) — drag box to move, corners to resize, outside to redraw"
+            )
+            dur = self.capture.duration_s
+            self.seek_scale.config(to=max(0.1, dur))
+            self.transport_frame.pack(fill="x", pady=(6, 4), after=self.cam_canvas)
+        else:
+            self.root.title("Badge Magic — Webcam Live Streamer")
+            self.var_source_label.set(
+                f"Webcam ({self.camera}) — drag box to move, corners to resize, outside to redraw"
+            )
+            self.transport_frame.pack_forget()
+
+    def _switch_source(self, video_path: Path | None) -> None:
+        old = self.capture
+        old.stop()
+        self.video_path = video_path
+        self.capture = self._make_capture(video_path)
+        self.var_mirror.set(video_path is None)
+        self._seeking = False
+        self.var_play_btn.set("Pause")
+        self._sync_source_ui()
+        if self.start_hardware:
+            self.capture.start()
+        if video_path is not None:
+            self.var_toast.set(f"Loaded: {video_path.name}")
+        else:
+            self.var_toast.set(f"Switched to webcam ({self.camera})")
 
     def _build_ui(self) -> None:
         bg = "#18181c"
@@ -638,7 +1013,7 @@ class WebcamApp:
 
         tk.Label(
             left,
-            text=f"Webcam ({self.camera}) — drag box to move, corners to resize, outside to redraw",
+            textvariable=self.var_source_label,
             bg=bg,
             fg=muted,
             font=("sans-serif", 9),
@@ -652,6 +1027,93 @@ class WebcamApp:
         self.cam_canvas.bind("<ButtonPress-1>", self._on_cam_down)
         self.cam_canvas.bind("<B1-Motion>", self._on_cam_drag)
         self.cam_canvas.bind("<ButtonRelease-1>", self._on_cam_up)
+
+        # Video playback transport bar (packed when a video file is active)
+        self.transport_frame = tk.Frame(left, bg=panel, padx=8, pady=6)
+        tk.Button(
+            self.transport_frame,
+            textvariable=self.var_play_btn,
+            command=self._on_toggle_play,
+            width=6,
+            bg="#32323b",
+            fg=fg,
+            activebackground="#444450",
+            activeforeground=fg,
+            relief="flat",
+            font=("sans-serif", 9),
+            padx=6,
+            pady=2,
+        ).pack(side="left", padx=(0, 8))
+
+        self.seek_scale = tk.Scale(
+            self.transport_frame,
+            from_=0.0,
+            to=1.0,
+            resolution=0.05,
+            orient="horizontal",
+            showvalue=False,
+            bg=panel,
+            fg=fg,
+            troughcolor="#121216",
+            activebackground=accent,
+            highlightthickness=0,
+            bd=0,
+            length=230,
+        )
+        self.seek_scale.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.seek_scale.bind("<ButtonPress-1>", self._on_seek_start)
+        self.seek_scale.bind("<ButtonRelease-1>", self._on_seek_end)
+
+        tk.Label(
+            self.transport_frame,
+            textvariable=self.var_time,
+            bg=panel,
+            fg=fg,
+            font=("monospace", 8),
+            width=13,
+            anchor="e",
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Checkbutton(
+            self.transport_frame,
+            text="Loop",
+            variable=self.var_loop,
+            bg=panel,
+            fg=fg,
+            activebackground=panel,
+            activeforeground=fg,
+            selectcolor="#18181c",
+            highlightthickness=0,
+            font=("sans-serif", 8),
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Label(
+            self.transport_frame,
+            textvariable=self.var_speed_label,
+            bg=panel,
+            fg=muted,
+            font=("monospace", 8),
+            width=5,
+            anchor="e",
+        ).pack(side="left")
+
+        tk.Scale(
+            self.transport_frame,
+            variable=self.var_speed,
+            from_=0.25,
+            to=2.0,
+            resolution=0.25,
+            orient="horizontal",
+            showvalue=False,
+            command=lambda v: self.var_speed_label.set(f"{float(v):.2f}×"),
+            bg=panel,
+            fg=fg,
+            troughcolor="#121216",
+            activebackground=accent,
+            highlightthickness=0,
+            bd=0,
+            length=70,
+        ).pack(side="left", padx=(4, 0))
 
         tk.Label(
             left,
@@ -772,6 +1234,15 @@ class WebcamApp:
             ]
         )
 
+        # Source selector
+        section("SOURCE")
+        btn_row(
+            [
+                ("Open Video…", self._on_open_video),
+                ("Webcam", self._on_use_webcam),
+            ]
+        )
+
         # Bounding box
         section("BOUNDING BOX")
         check_row("Lock 4:1 Aspect (44×11)", self.var_lock_aspect, self._on_lock_toggle)
@@ -856,6 +1327,41 @@ class WebcamApp:
 
     # --- Controls callbacks ---
 
+    def _on_open_video(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select Video File",
+            filetypes=[
+                (
+                    "Video files",
+                    "*.mp4 *.mkv *.webm *.avi *.mov *.m4v *.gif *.mpeg *.mpg *.flv *.wmv",
+                ),
+                ("All files", "*.*"),
+            ],
+        )
+        if path:
+            self._switch_source(Path(path))
+
+    def _on_use_webcam(self) -> None:
+        if self._is_video():
+            self._switch_source(None)
+
+    def _on_toggle_play(self) -> None:
+        if isinstance(self.capture, VideoFileCapture):
+            paused = self.capture.toggle_paused()
+            self.var_play_btn.set("Play" if paused else "Pause")
+
+    def _on_space(self, _event: tk.Event[Any]) -> None:
+        if isinstance(self.capture, VideoFileCapture):
+            self._on_toggle_play()
+
+    def _on_seek_start(self, _event: tk.Event[Any]) -> None:
+        self._seeking = True
+
+    def _on_seek_end(self, _event: tk.Event[Any]) -> None:
+        if isinstance(self.capture, VideoFileCapture):
+            self.capture.seek(float(self.seek_scale.get()))
+        self._seeking = False
+
     def _on_lock_toggle(self) -> None:
         if self.var_lock_aspect.get():
             self.bbox = clamp_bbox(self.bbox, True)
@@ -879,7 +1385,7 @@ class WebcamApp:
         self.var_fps.set(30)
         self.var_dither.set("bayer")
         self.var_levels.set("16")
-        self.var_mirror.set(True)
+        self.var_mirror.set(not self._is_video())
         self.var_autolevel.set(False)
         self.var_invert.set(False)
         self.var_lock_aspect.set(True)
@@ -1005,6 +1511,16 @@ class WebcamApp:
         if snap_res is not None:
             self.var_toast.set(snap_res)
 
+        if isinstance(self.capture, VideoFileCapture):
+            self.capture.loop = self.var_loop.get()
+            self.capture.speed = float(self.var_speed.get())
+            self.var_play_btn.set("Play" if self.capture.paused else "Pause")
+            dur = self.capture.duration_s
+            pos = self.capture.position_s
+            self.var_time.set(f"{_fmt_time(pos)} / {_fmt_time(dur)}")
+            if not self._seeking:
+                self.seek_scale.set(min(dur, pos) if dur > 0.0 else 0.0)
+
         frame = self.capture.get_frame()
         if frame is not None:
             params = self._current_params()
@@ -1018,13 +1534,13 @@ class WebcamApp:
             self.cam_canvas.create_text(
                 CAM_W // 2,
                 CAM_H // 2,
-                text=f"Camera error:\n{self.capture.error}",
+                text=f"Source error:\n{self.capture.error}",
                 fill="#ff6b6b",
                 font=("sans-serif", 11),
                 justify="center",
             )
 
-        interval_ms = max(25, int(round(1000.0 / min(30, max(5, self.var_fps.get())))))
+        interval_ms = max(16, int(round(1000.0 / min(45, max(5, self.var_fps.get())))))
         self.root.after(interval_ms, self._tick)
 
     def _on_close(self) -> None:
@@ -1035,6 +1551,7 @@ class WebcamApp:
 
 def run_gui(
     camera: str = "/dev/video0",
+    video: str | Path | None = None,
     port: str | None = None,
     dither: str = "bayer",
     gamma: float = 1.0,
@@ -1045,6 +1562,7 @@ def run_gui(
     WebcamApp(
         root,
         camera=camera,
+        video=video,
         port=port,
         dither=dither,
         gamma=gamma,
@@ -1056,5 +1574,40 @@ def run_gui(
     return 0
 
 
+def _parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Interactive webcam or video file streamer GUI for Badge Magic (G16F)."
+    )
+    p.add_argument("video_pos", nargs="?", type=Path, default=None, help="Optional video file path")
+    p.add_argument("--video", type=Path, default=None, help="Arbitrary video file to play/stream")
+    p.add_argument("--camera", default="/dev/video0", help="V4L2 webcam device path (default: /dev/video0)")
+    p.add_argument("--port", default=None, help="Serial port (default: auto-detect 0416:5020)")
+    p.add_argument(
+        "--dither",
+        choices=("none", "bayer", "floyd", "atkinson"),
+        default="bayer",
+        help="Quantization dithering (default: bayer)",
+    )
+    p.add_argument("--gamma", type=float, default=1.0, help="Gamma correction (default: 1.0)")
+    p.add_argument("--invert", action="store_true", help="Invert brightness")
+    p.add_argument("--fps", type=float, default=30.0, help="Target transmit FPS (5..58, default: 30)")
+    return p.parse_args()
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_gui())
+    args = _parse_args()
+    video_path = args.video if args.video is not None else args.video_pos
+    if video_path is not None and not video_path.is_file():
+        print(f"Error: video file not found: {video_path}", file=sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(
+        run_gui(
+            camera=args.camera,
+            video=video_path,
+            port=args.port,
+            dither=args.dither,
+            gamma=args.gamma,
+            invert=args.invert,
+            fps=args.fps,
+        )
+    )

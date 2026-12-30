@@ -106,14 +106,15 @@ python3 tools/send_gif.py path/to/your.gif --fit cover --dither bayer --gamma 1.
 | Flag | Default | Description |
 |---|---|---|
 | `gif` | — | Input GIF or image file. |
-| `--webcam` | off | Launch the interactive webcam GUI streamer (`G16F`). |
+| `--webcam` | off | Launch the interactive GUI streamer for a live webcam (`G16F`). |
+| `--video PATH` | — | Launch the interactive GUI streamer for any video file (`G16F`). |
 | `--camera PATH` | `/dev/video0` | V4L2 camera device for `--webcam`. |
 | `--port PORT` | auto (`0416:5020`) | Explicit CDC serial port (e.g. `/dev/ttyACM0`). |
 | `--stream` | off | Stream frames live to RAM (`G16F`) instead of writing flash. |
 | `--loops N` | `0` (infinite) | Number of loops in `--stream` mode (`0` = until `Ctrl+C`). |
 | `--fit {contain,cover,stretch}` | `contain` | Resize strategy when input is not `44×11`. |
 | `--gamma FLOAT` | `1.0` | Gamma adjustment applied before quantization. |
-| `--dither {none,bayer,floyd,atkinson}` | `none` (`bayer` for webcam) | Quantization dithering algorithm. |
+| `--dither {none,bayer,floyd,atkinson}` | `none` (`bayer` for GUI) | Quantization dithering algorithm. |
 | `--invert` | off | Invert brightness levels. |
 | `--fps FPS` / `--delay-ms MS` | from GIF | Override playback speed (min `17 ms` / max `~58 FPS`). |
 | `--max-frames N` | `130` (flash) / unlimited (stream) | Cap number of converted frames. |
@@ -140,27 +141,36 @@ Because frames are unpacked in the main loop and latched at vsync, live updates 
 
 ---
 
-### 3. Interactive Webcam-to-Badge GUI (`--webcam`)
+### 3. Interactive Webcam & Video-to-Badge GUI (`--webcam` / `--video`)
 
-Capture live V4L2 video via `ffmpeg`, crop any region interactively, tune image processing in real time, preview the exact `44×11` red LED output, and stream `G16F` frames live to the badge:
+Capture live V4L2 webcam video **or play any video file** (`.mp4`, `.mkv`, `.webm`, `.avi`, `.mov`, `.gif`, etc.) via `ffmpeg`, crop any region interactively, tune image processing in real time, preview the exact `44×11` red LED output, and stream `G16F` frames live to the badge:
 
 ```bash
+# Live webcam
 python3 tools/send_gif.py --webcam
 python3 tools/send_gif.py --webcam --camera /dev/video2
-# or launch directly:
+
+# Arbitrary video file
+python3 tools/send_gif.py --video path/to/video.mp4
+
+# Or launch the GUI directly:
 python3 tools/webcam_gui.py
+python3 tools/webcam_gui.py path/to/video.mp4
+python3 tools/webcam_gui.py --video path/to/video.mp4
 ```
 
 #### GUI Controls
 
-- **Live Webcam Canvas:** drag inside the box to move, drag corners to resize, or drag outside to draw a new bounding box.
+- **Source Switching:** `Open Video…` file picker and `Webcam` button to switch live between a video file and your camera.
+- **Live Source Canvas:** drag inside the box to move, drag corners to resize, or drag outside to draw a new bounding box. Arbitrary video aspect ratios are letterboxed unstretched inside the `640×360` canvas.
+- **Video Playback Bar** *(shown when a video is loaded)*: `Pause`/`Play` button (also bound to `Space`), interactive seek bar with `MM:SS / MM:SS` timecode, `Loop` toggle, and playback `Speed` slider (`0.25×..2.00×`).
 - **Bounding Box:** `Lock 4:1 Aspect (44×11)`, `Center 4:1 Box`, `Full Frame`.
 - **Live 44×11 LED Matrix Preview:** displays the exact quantized brightness levels sent to the badge.
 - **Streaming:** `Stream to Badge` toggle, live status/FPS readout, `Reconnect USB`, and **`Snapshot → Flash`** (uploads the current frame persistently to flash).
 - **Dithering:** `None`, `Bayer 4×4`, `Floyd-Steinberg`, `Atkinson`.
 - **Brightness Levels:** `16-lvl` (full 4-bit), `4-lvl`, `3-lvl`.
 - **Image Adjustments:** `Brightness` (`-1.0..1.0`), `Contrast` (`0.2..3.0`), `Gamma` (`0.3..3.0`), `Edge Boost` (`0.0..2.0`), `Target FPS` (`5..58`).
-- **Toggles & Utility:** `Mirror`, `Auto-Level`, `Invert`, and `Reset Controls`.
+- **Toggles & Utility:** `Mirror` (defaults off for video, on for webcam), `Auto-Level`, `Invert`, and `Reset Controls`.
 
 ---
 
