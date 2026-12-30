@@ -1097,6 +1097,175 @@ static void grayscale_vsync_and_live(void)
 			"coalesced G16F frames across 64B boundary display cleanly");
 }
 
+static void make_link_pkt(ble_link_pkt_t *p, uint8_t mode, uint32_t tick)
+{
+	memset(p, 0, sizeof(*p));
+	p->magic[0] = 'B';
+	p->magic[1] = 'L';
+	p->mode = mode;
+	p->sim_tick = tick;
+}
+
+static int gs_energy(void)
+{
+	int sum = 0;
+	for (int x = 0; x < LED_COLS; x++) {
+		sum += __builtin_popcount(fb[x] & 0x7FF) * 1;
+		for (int p = 0; p < GS_BCM_PLANES - 1; p++)
+			sum += __builtin_popcount(fb_bcm[p][x] & 0x7FF) * (1 << (p + 1));
+	}
+	return sum;
+}
+
+static void ble_link_modes(void)
+{
+	const uint8_t mac_lo[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x10 }; // < sim_mac (0x20)
+	const uint8_t mac_hi1[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x30 };
+	const uint8_t mac_hi2[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x40 };
+	ble_link_pkt_t pkt;
+
+	start_with_message();
+
+	// 1. Enter ARC from Games submenu (index 3)
+	open_entry(ENTRY_GAMES);
+	for (int i = 0; i < 3; i++)
+		press(&key2, TAP);
+	press(&key2, HOLD);
+	check(mode == GAME && ble_link_active() == BLELINK_ARC && fb_grayscale == 1 && seen.ble_link_active,
+			"ARC starts in 4-bit grayscale with BLE link radio active");
+
+	// Weak RSSI (-88 dBm) vs strong RSSI (-40 dBm)
+	make_link_pkt(&pkt, BLELINK_ARC, 10);
+	for (int i = 0; i < 12; i++) {
+		ble_link_on_rx(mac_hi1, -88, (const uint8_t *)&pkt, sizeof(pkt));
+		run(40);
+	}
+	int far_energy = gs_energy();
+	for (int i = 0; i < 20; i++) {
+		pkt.sim_tick++;
+		ble_link_on_rx(mac_hi1, -40, (const uint8_t *)&pkt, sizeof(pkt));
+		run(40);
+	}
+	int near_energy = gs_energy();
+	check(ble_link_unit_count() == 2 && ble_link_rssi_dbm() > -50,
+			"ARC tracks peer and smooths RSSI");
+	check(near_energy > far_energy,
+			"ARC brightens strongly as badges get closer");
+
+	// Return to menu stops radio & exits grayscale
+	press(&key2, HOLD);
+	check(mode == MENU && !seen.ble_link_active && ble_link_active() == BLELINK_NONE && fb_grayscale == 0,
+			"leaving ARC stops BLE link radio and restores 1-bit mode");
+
+	// 2. Enter KOI POND from Games submenu (index 4; menu_cursor is already on GAMES)
+	press(&key2, HOLD);
+	for (int i = 0; i < 4; i++)
+		press(&key2, TAP);
+	press(&key2, HOLD);
+	check(mode == GAME && ble_link_active() == BLELINK_KOI && fb_grayscale == 1 && seen.ble_link_active,
+			"KOI POND starts in 4-bit grayscale with BLE link radio active");
+	check(ble_link_unit_count() == 1 && ble_link_my_slot() == 0,
+			"KOI POND starts solo (11x44)");
+
+	// Auto-discover 1 peer -> 2-badge tank (25 rows incl. 3-px bezel) sorted by MAC
+	make_link_pkt(&pkt, BLELINK_KOI, 20);
+	ble_link_on_rx(mac_lo, -55, (const uint8_t *)&pkt, sizeof(pkt));
+	check(ble_link_unit_count() == 2 && ble_link_my_slot() == 1,
+			"1 lower-MAC peer forms 2-badge pond with self in slot 1");
+
+	// Verify koi render active 4-bit pixels across both slot 1 and slot 0 (with 3-px bezel)
+	int slot1_energy = 0;
+	for (int i = 0; i < 60; i++) {
+		pkt.sim_tick++;
+		ble_link_on_rx(mac_lo, -55, (const uint8_t *)&pkt, sizeof(pkt));
+		run(35);
+		int e = gs_energy();
+		if (e > slot1_energy)
+			slot1_energy = e;
+	}
+	press(&key2, TAP);
+	check(ble_link_my_slot() == 0, "KEY2 tap switches 2-badge pond to slot 0");
+	int slot0_energy = 0;
+	for (int i = 0; i < 60; i++) {
+		pkt.sim_tick++;
+		ble_link_on_rx(mac_lo, -55, (const uint8_t *)&pkt, sizeof(pkt));
+		run(35);
+		int e = gs_energy();
+		if (e > slot0_energy)
+			slot0_energy = e;
+	}
+	check(slot0_energy > 0 && slot1_energy > 0,
+			"KOI POND renders 4-bit pixels across both slots of 25-row bezel tank");
+	press(&key2, TAP); // restore offset so self is back in slot 1 before expanding
+
+	ble_link_on_rx(mac_hi1, -60, (const uint8_t *)&pkt, sizeof(pkt));
+	ble_link_on_rx(mac_hi2, -62, (const uint8_t *)&pkt, sizeof(pkt));
+	check(ble_link_unit_count() == 4 && ble_link_my_slot() == 1,
+			"3 peers auto-expand pond to 4 units sorted by MAC");
+
+	// KEY2 tap cycles slot offset cleanly
+	press(&key2, TAP);
+	check(ble_link_my_slot() == 2, "KEY2 tap cycles physical stack slot");
+
+	// Peers expire after >2.5 s silence back to solo
+	run(3000);
+	check(ble_link_unit_count() == 1 && ble_link_my_slot() == 0,
+			"silent peers expire back to solo 11x44 pond");
+
+	press(&key2, HOLD);
+	check(mode == MENU && !seen.ble_link_active && fb_grayscale == 0,
+			"leaving KOI POND stops BLE link radio and restores 1-bit mode");
+}
+
+static void charging_screen(void)
+{
+	start_with_message();
+
+	// 1. Hardware CHARGE_STT pin active -> enters 4-bit charging progress screen
+	board.charging = true;
+	run(600);
+	check(mode == CHARGING && fb_grayscale == 1 && charging_is_active() && gs_energy() > 0,
+			"charging screen activates when CHARGE_STT goes active");
+
+	// 2. Unplug -> returns cleanly to normal 1-bit message
+	board.charging = false;
+	run(1600);
+	check(mode == NORMAL && fb_grayscale == 0 && !charging_is_active() && shows(1),
+			"unplugging exits charging screen and restores message");
+
+	// 3. USB enumeration active (even without CHARGE_STT) -> enters charging screen
+	board.usb_connected = true;
+	run(600);
+	check(mode == CHARGING && fb_grayscale == 1 && charging_is_active(),
+			"charging screen activates when USB is connected");
+
+	// 4. Short-press KEY1 dismisses charging screen and stays dismissed while plugged in
+	press(&key1, TAP);
+	run(1200);
+	check(mode == NORMAL && !charging_is_active() && shows(1),
+			"button press dismisses charging screen while still plugged in");
+
+	// 5. Unplug then replug clears dismissed state and shows charging screen again
+	board.usb_connected = false;
+	run(1000);
+	board.charging = true;
+	run(600);
+	check(mode == CHARGING && charging_is_active(),
+			"replugging re-enables charging screen");
+
+	// 6. Receiving a live G16F frame takes over cleanly from charging screen
+	uint8_t live[GS_LIVE_PACKET_SIZE];
+	memcpy(live, GS_LIVE_MAGIC, 4);
+	pack_gs_pixels(live + 4, 2);
+	for (int at = 0; at < (int)sizeof(live); at += 64) {
+		int chunk = (int)sizeof(live) - at < 64 ? (int)sizeof(live) - at : 64;
+		check(legacy_usb_rx(live + at, chunk) == 0, "G16F chunk accepted on charging screen");
+	}
+	run(50);
+	check(mode == NORMAL && fb_grayscale == 1 && !charging_is_active(),
+			"live G16F stream dismisses charging screen cleanly");
+}
+
 static void without_key1(void)
 {
 	run(4000);
@@ -1150,6 +1319,8 @@ const struct test tests[] = {
 	{ "key1_stuck", key1_stuck },
 	{ "grayscale_anim", grayscale_anim, grayscale_anim_after_restart },
 	{ "grayscale_vsync_and_live", grayscale_vsync_and_live },
+	{ "ble_link", ble_link_modes },
+	{ "charging_screen", charging_screen },
 	{ "without_key1", without_key1 },
 	{ 0 },
 };

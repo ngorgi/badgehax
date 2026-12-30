@@ -2,7 +2,9 @@
 #pragma once
 
 #include "bmlist.h"
+#include "blelink.h"
 #include "button.h"
+#include "charging.h"
 #include "config.h"
 #include "data.h"
 #include "gsanim.h"
@@ -14,7 +16,7 @@
 #include "heap.h"
 
 /* From main.c of the firmware */
-enum { MENU, NORMAL, DOWNLOAD, CLOCK, GAME, POWER_OFF };
+enum { MENU, NORMAL, DOWNLOAD, CLOCK, GAME, CHARGING, POWER_OFF };
 extern volatile uint16_t fb[LED_COLS];
 extern volatile uint16_t fb_bcm[GS_BCM_PLANES - 1][LED_COLS];
 extern volatile uint8_t fb_grayscale;

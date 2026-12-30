@@ -1,0 +1,39 @@
+#ifndef __BLELINK_H__
+#define __BLELINK_H__
+
+#include <stdint.h>
+
+#define BLELINK_NONE      (0)
+#define BLELINK_ARC       (1)
+#define BLELINK_KOI       (2)
+
+#define BLELINK_MAX_PEERS (7) /* up to 8 badges total (88x44 virtual pond) */
+
+typedef struct {
+	uint8_t  magic[2];   /* 'B', 'L' */
+	uint8_t  mode;       /* BLELINK_ARC or BLELINK_KOI */
+	uint8_t  seq;        /* incrementing tx counter */
+	uint32_t sim_tick;   /* shared animation frame counter (LE) */
+	uint8_t  flags;      /* bit 0: surge trigger, bit 1: ripple active */
+	uint8_t  param0;     /* ARC: surge_seq | KOI: ripple_x (0..43) */
+	uint8_t  param1;     /* ARC: edge_hint | KOI: ripple_y (0..87) */
+	uint8_t  ripple_seq; /* KOI: ripple event sequence */
+	uint8_t  slot_hint;  /* KOI: sender's current slot */
+	uint8_t  reserved;
+} __attribute__((packed)) ble_link_pkt_t;
+
+void ble_link_init(void);
+void ble_link_start(uint8_t mode);
+void ble_link_stop(void);
+uint8_t ble_link_active(void);
+
+/* Callback wired to ble_link_radio_init() (also called directly by simulator). */
+void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
+                    const uint8_t *payload, uint8_t len);
+
+/* Inspection helpers (used by simulator tests). */
+uint8_t ble_link_unit_count(void);
+uint8_t ble_link_my_slot(void);
+int8_t  ble_link_rssi_dbm(void);
+
+#endif /* __BLELINK_H__ */

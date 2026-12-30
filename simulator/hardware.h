@@ -19,6 +19,7 @@ extern struct board {
 	uint32_t tied_high[2], tied_low[2]; // pins that are connected to a level anyway
 	uint32_t noisy[2];   // pins that read something else every time
 	bool charging;
+	bool usb_connected;
 	bool ignore_off;     // keep running after a power off, for the random test
 	uint32_t off_seconds; // that the badge was off, before this start
 	uint8_t reset;       // kind of the last reset, 5 is waking up after OFF
@@ -33,6 +34,9 @@ extern struct seen {
 	bool usb;            // started
 	int rtc_set;
 	bool advertising;
+	bool ble_link_active;
+	uint8_t ble_link_adv[24];
+	uint8_t ble_link_adv_len;
 	int answer;          // to the last command, -1 for none
 	uint8_t data[20];    // that came with the answer
 	int data_len;

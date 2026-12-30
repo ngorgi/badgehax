@@ -388,6 +388,35 @@ void tmos_clockInit(void) {}
 void peripheral_init(void) {}
 void ble_enable_advertise(void) { seen.advertising = true; }
 void ble_disable_advertise(void) { seen.advertising = false; }
+
+uint8_t sim_mac[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x20 };
+void ble_link_radio_init(void (*cb)(const uint8_t[6], int8_t, const uint8_t *, uint8_t)) { (void)cb; }
+void ble_link_radio_start(const uint8_t *payload, uint8_t len)
+{
+	seen.ble_link_active = true;
+	if (len > sizeof(seen.ble_link_adv))
+		len = sizeof(seen.ble_link_adv);
+	memcpy(seen.ble_link_adv, payload, len);
+	seen.ble_link_adv_len = len;
+}
+void ble_link_radio_update(const uint8_t *payload, uint8_t len)
+{
+	if (!seen.ble_link_active)
+		return;
+	if (len > sizeof(seen.ble_link_adv))
+		len = sizeof(seen.ble_link_adv);
+	memcpy(seen.ble_link_adv, payload, len);
+	seen.ble_link_adv_len = len;
+}
+void ble_link_radio_stop(void) { seen.ble_link_active = false; }
+void ble_link_radio_stats(uint32_t *all_rx, uint32_t *bl_rx, uint8_t *disc_rc, uint8_t *adv_rc)
+{
+	if (all_rx) *all_rx = 0;
+	if (bl_rx) *bl_rx = 0;
+	if (disc_rc) *disc_rc = 0;
+	if (adv_rc) *adv_rc = 0;
+}
+void ble_link_get_mac(uint8_t mac[6]) { memcpy(mac, sim_mac, 6); }
 int legacy_registerService(void) { return 0; }
 int devInfo_registerService(void) { return 0; }
 int batt_registerService(void) { return 0; }
@@ -405,6 +434,7 @@ bStatus_t ng_notify(uint8_t *value, uint8_t len)
 }
 
 void usb_start(void) { seen.usb = true; }
+uint8_t usb_is_connected(void) { return board.usb_connected ? 1 : 0; }
 void cdc_onWrite(void (*handler)(uint8_t *, uint16_t)) { (void)handler; }
 void hiddev_onWrite(void (*handler)(uint8_t *, uint16_t)) { (void)handler; }
 

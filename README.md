@@ -72,6 +72,8 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 - **USB CDC-ACM fixes** and static descriptor buffer (no heap `realloc()` exhaustion).
 - **Hands-free bootloader jump (`G16BOOT!`)**: flash new firmware over USB without holding `KEY2` after the initial install.
 - **Interactive webcam-to-badge GUI streamer** (`--webcam` / [tools/webcam_gui.py](tools/webcam_gui.py)).
+- **Multi-badge BLE effects (`ARC` & `KOI POND`)** in the on-badge `GAMES` menu — no computer required, with automatic peer discovery, MAC-based ordering, and **3-pixel bezel gap compensation** (`1.5 px` per badge edge).
+- **4-bit grayscale USB charging progress screen** with animated battery bar, shimmer wave, pulsing bolt, and live percentage readout when plugged into USB.
 - **66 rebuilt 4-bit sample GIF animations** in `tools/samples/` (all `44×11`, `120–128` frames, fitting inside Data-Flash).
 
 ### Branches & Tags
@@ -206,8 +208,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/samples/generate_all.py
 Everything from upstream remains available:
 
 - **BLE & 1-bit USB uploads:** compatible with the [Badge Magic app](https://github.com/fossasia/badgemagic-app), [led-name-badge-ls32](https://github.com/fossasia/led-name-badge-ls32), `tools/badge.py`, and raw `wang` messages over USB HID or CDC (`/dev/ttyACM0`). Sending a legacy `wang` message cleanly switches the display back from 4-bit grayscale to 1-bit mode.
-- **On-badge menu:** hold **KEY2** (wait for menu; holding past ~2.2 s enters bootloader mode) to access `ANIMATION`, `BT-PAIRING`, `CLOCK MODE` (clock/stopwatch), `GAMES` (Snake, Flappy, Pong), `SECURITY` (BLE PIN), and `OFF`.
-- **Charging & version readout:** while charging, the badge displays the battery indicator and abbreviated firmware version tag. Version is also exposed via BLE Device Information (`0x180A`/`0x2A26`) and the USB serial string descriptor.
+- **On-badge menu:** hold **KEY2** (wait for menu; holding past ~2.2 s enters bootloader mode) to access `ANIMATION`, `BT-PAIRING`, `CLOCK MODE` (clock/stopwatch), `GAMES` (`SNAKE`, `FLAPPY`, `PONG`, `ARC`, `KOI POND`), `SECURITY` (BLE PIN), and `OFF`.
+- **Multi-badge BLE modes (`GAMES` → `ARC` / `KOI POND`):**
+  - Badges run standalone on battery using coexisting BLE Peripheral + Central advertising/scanning (`0xFFFF` `"BL"` beacons), locking clocks to the lowest-MAC leader and compensating for a **3-pixel bezel gap** between adjacent badges (`1.5 px` per edge).
+  - **`ARC` (side-by-side, RSSI-driven):** magnetic corona, tendrils, plasma pulses, and synchronized lightning bolts bridge across the horizontal bezel gap and brighten as badges get closer. **KEY1** flips facing edge; **KEY2** triggers a synchronized plasma surge.
+  - **`KOI POND` (stacked vertically, auto-expands to N badges):** articulated 4-bit koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` for 2 badges, `39` for 3, etc.) with vertical weaving across the 3-px bezel gap. **KEY1** drops a synced water ripple; **KEY2** cycles the badge's vertical stack slot.
+- **USB charging progress screen:** automatically appears when USB is connected or `CHARGE_STT` is active, displaying a 4-bit grayscale battery casing, sub-column progress bar with animated charging shimmer, pulsing lightning bolt (steady glow when full), and live percentage (`font3x5`). Short-press **KEY1**/**KEY2** to dismiss to normal playback (long-press **KEY2** for menu), or start any USB upload/stream (`G16A`/`G16F`/`wang`) to take over immediately; unplugging exits automatically.
+- **Boot-time charging & version readout:** on boot with `ble_always_on = 0`, the badge shows the legacy battery indicator and abbreviated firmware version tag. Version is also exposed via BLE Device Information (`0x180A`/`0x2A26`) and the USB serial string descriptor.
 
 ---
 
@@ -220,6 +227,7 @@ All custom grayscale/control commands travel over the USB CDC-ACM bulk OUT endpo
 | Persistent animation | `G16A` | `16 + N × 244` bytes (max `31,744 B`, `N <= 130`) | Streams to Data-Flash (`0x0000..0x7BFF`), atomically commits magic at offset `0`, replies `G16A OK\n` or `G16A ERR\n`. |
 | Live RAM frame | `G16F` | `4 + 242 = 246` bytes | Sent in ≤64 B chunks; queued out of `USB_IRQHandler`, unpacked in main loop, latched at vsync. No flash writes. |
 | Bootloader jump | `G16BOOT!` | `8` bytes (exact packet, when no `G16A` upload is active) | Schedules `jump_to_bootloader()` in 30 ms, disconnects USB, erases Code-Flash block 0 from RAM, and resets into WCH USB ISP (`4348:55e0`). |
+| Live diagnostics | `G16STAT?` | `8` bytes (exact packet, when no `G16A` upload is active) | Replies with BLE link & power telemetry: `BL m=... n=... s=... rssi=... mac=... disc=... adv=... all=... bl=... chg=... usb=... bat=...\n`. |
 
 ### `G16A` Binary Layout
 
@@ -263,7 +271,7 @@ Other upstream build flags (always run `make clean` when switching flags):
 
 ### Running the Simulator Tests
 
-The repo includes a PC simulator (`simulator/`) with both a badge-heap build and a guarded-heap build (43 tests covering menus, power/off-log, button timing, `G16A`/`G16F` grayscale vsync/deferred-unpack, and `G16BOOT!`):
+The repo includes a PC simulator (`simulator/`) with both a badge-heap build and a guarded-heap build (45 tests covering menus, power/off-log, button timing, `G16A`/`G16F` grayscale vsync/deferred-unpack, `G16BOOT!`, multi-badge BLE link modes, and the 4-bit USB charging screen):
 
 ```bash
 make -C simulator test

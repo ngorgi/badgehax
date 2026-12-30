@@ -9,6 +9,8 @@
 #define GS_LIVE_MAGIC       "G16F"
 #define GS_BOOT_MAGIC       "G16BOOT!"
 #define GS_BOOT_MAGIC_LEN   (8)
+#define GS_STAT_MAGIC       "G16STAT?"
+#define GS_STAT_MAGIC_LEN   (8)
 #define GS_ANIM_VERSION     (1)
 #define GS_BCM_PLANES       (6)                           /* 6-bit linear BCM (0..63) */
 #define GS_FRAME_BYTES      (LED_COLS * LED_ROWS * 4 / 8) /* 242 bytes, 4bpp packed */
@@ -59,6 +61,8 @@ void gs_commit_packed_frame(const uint8_t *px);
 
 /* Implemented in main.c: schedules software jump to USB ISP bootloader. */
 void gs_request_bootloader(void);
+/* Implemented in main.c: sends BLE link diagnostic line over USB CDC. */
+void gs_request_stat(void);
 
 /* Playback from Data-Flash. */
 int gs_anim_load(void);

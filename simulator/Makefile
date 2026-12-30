@@ -8,7 +8,7 @@ BUILD = build
 SEED ?= 1
 ROUNDS ?= 5000
 
-FIRMWARE = main animation bmlist button config data flappy font font3x5 game \
+FIRMWARE = main animation blelink bmlist button charging config data flappy font font3x5 game \
 	gsanim legacyctrl ngctrl offlog pong power resource util xbm util/crc
 SIMULATOR = hardware sim tests random
 

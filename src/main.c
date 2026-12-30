@@ -15,8 +15,10 @@
 #include "game.h"
 #include "flappy.h"
 #include "pong.h"
+#include "blelink.h"
 
 #include "power.h"
+#include "charging.h"
 #include "offlog.h"
 #include "data.h"
 #include "config.h"
@@ -40,6 +42,7 @@ enum MODES {
     DOWNLOAD,
     CLOCK,
 	GAME,
+	CHARGING,
 	POWER_OFF,
     MODES_COUNT,
 };
@@ -84,6 +87,7 @@ static const char *menu_labels[] = {
 #define GS_LIVE_ENTER       (1 << 11)
 #define GS_LIVE_UNPACK      (1 << 12)
 #define GS_BOOTLOADER       (1 << 13)
+#define GS_STAT             (1 << 14)
 
 #define TMR0_1BIT_TICKS     ((FREQ_SYS / 2000) / 2)
 #define TMR0_GS_BASE_TICKS  (FREQ_SYS / 1000000 * 7)  /* 7, 14, 28, 56, 112, 112+112 us (441 us/dcol -> ~99 Hz) */
@@ -339,6 +343,7 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	}
 
 	if (events & GS_LIVE_ENTER) {
+		charging_dismiss();
 		menu_idle_stop();
 		games_stop();
 		tmos_stop_task(common_taskid, ANI_NEXT_STEP);
@@ -380,6 +385,27 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		return events ^ GS_BOOTLOADER;
 	}
 
+	if (events & GS_STAT) {
+		uint32_t all_rx = 0, bl_rx = 0;
+		uint8_t disc_rc = 0xFF, adv_rc = 0xFF;
+		uint8_t mac[6];
+		char buf[128];
+
+		ble_link_get_mac(mac);
+		ble_link_radio_stats(&all_rx, &bl_rx, &disc_rc, &adv_rc);
+		int n = snprintf(buf, sizeof(buf),
+			"BL m=%u n=%u s=%u rssi=%d mac=%02x%02x%02x%02x%02x%02x disc=%u adv=%u all=%lu bl=%lu chg=%u usb=%u bat=%d\n",
+			ble_link_active(), ble_link_unit_count(), ble_link_my_slot(),
+			(int)ble_link_rssi_dbm(),
+			mac[5], mac[4], mac[3], mac[2], mac[1], mac[0],
+			disc_rc, adv_rc, (unsigned long)all_rx, (unsigned long)bl_rx,
+			(unsigned)charging_status(), (unsigned)usb_is_connected(),
+			batt_raw2percent(batt_raw()));
+		if (n > 0)
+			cdc_tx_poll((uint8_t *)buf, n, 50);
+		return events ^ GS_STAT;
+	}
+
 	return 0;
 }
 
@@ -389,6 +415,7 @@ void ble_setup()
 	tmos_clockInit();
 
 	peripheral_init();
+	ble_link_radio_init(ble_link_on_rx);
 
 	if (! badge_cfg.ble_always_on) {
 		ble_disable_advertise();
@@ -430,6 +457,7 @@ static void games_stop()
 	game_stop();
 	flappy_stop();
 	pong_stop();
+	ble_link_stop();
 }
 
 static void start_ble_animation()
@@ -461,6 +489,7 @@ static void resume_from_streaming()
 
 static void stop_all_animation()
 {
+	charging_stop();
 	tmos_stop_task(common_taskid, ANI_NEXT_STEP);
 	tmos_stop_task(common_taskid, ANI_MARQUE);
 	tmos_stop_task(common_taskid, ANI_FLASH);
@@ -483,6 +512,7 @@ int streaming_enabled;
 uint8_t streaming_setting(uint8_t *params, uint16_t len)
 {
 	if (params[0] == 0x00) { // enter streaming mode
+		charging_dismiss();
 		menu_idle_stop();
 		games_stop();
 		stop_all_animation();
@@ -692,6 +722,7 @@ static void menu_select(){
             enter_security_submenu();
             break;
         case MENU_IDX_OFF:
+            charging_dismiss();
             mode = POWER_OFF;
             menu_idle_stop();
             stop_all_animation(); // blank the display right away
@@ -874,14 +905,14 @@ static void enter_clock_submenu()
     disp_clock_submenu();
 }
 
-// Games submenu: 0 = Snake, 1 = Flappy, 2 = Pong
-#define GAMES_COUNT 3
+// Games submenu: 0 = Snake, 1 = Flappy, 2 = Pong, 3 = Arc, 4 = Koi Pond
+#define GAMES_COUNT 5
 static int games_submenu_sel = 0;
 
 static void disp_games_submenu(void)
 {
     memset(fb, 0, sizeof(fb));
-    static const char *labels[] = { "SNAKE", "FLAPPY", "PONG" };
+    static const char *labels[] = { "SNAKE", "FLAPPY", "PONG", "ARC", "KOI POND" };
 
     int page  = games_submenu_sel / 2;
     int item0 = page * 2;
@@ -924,6 +955,12 @@ static void games_submenu_select(void)
         case 2:
             pong_start((uint16_t *)fb);
             break;
+        case 3:
+            ble_link_start(BLELINK_ARC);
+            break;
+        case 4:
+            ble_link_start(BLELINK_KOI);
+            break;
     }
 }
 
@@ -947,6 +984,7 @@ static void enter_games_submenu(void)
 
 void return_to_menu()
 {
+    charging_dismiss();
     games_stop();
     stop_all_animation();
     tmos_stop_task(common_taskid, CLOCK_TICK);
@@ -1050,12 +1088,53 @@ static void enter_animation_mode()
 	mode_setup_normal();
 }
 
+static void charging_dismiss_to_normal(void)
+{
+	charging_dismiss();
+	stop_all_animation();
+	enter_animation_mode();
+}
+
+static void charging_dismiss_to_menu(void)
+{
+	charging_dismiss();
+	return_to_menu();
+}
+
+static void enter_charging_mode(void)
+{
+	if (mode == POWER_OFF || gs_live_mode || streaming_enabled || gs_rx_is_active())
+		return;
+	menu_idle_stop();
+	games_stop();
+	stop_all_animation();
+	tmos_stop_task(common_taskid, CLOCK_TICK);
+	tmos_stop_task(common_taskid, STOPWATCH_TICK);
+	sw_state = SW_STOPPED;
+	clock_active = 0;
+	mode = CHARGING;
+	btn_onOnePress(KEY1, charging_dismiss_to_normal);
+	btn_onOnePress(KEY2, charging_dismiss_to_normal);
+	btn_onLongPress(KEY1, NULL);
+	btn_onLongPress(KEY2, charging_dismiss_to_menu);
+	charging_start();
+}
+
+static void exit_charging_mode(void)
+{
+	if (mode == CHARGING) {
+		stop_all_animation();
+		enter_animation_mode();
+	}
+}
+
 static void key1_found(uint8_t pin, uint8_t high)
 {
 	badge_cfg.key1_pin = pin;
 	badge_cfg.key1_high = high;
 	cfg_writeflash_def(&badge_cfg);
 
+	charging_dismiss();
 	stop_all_animation();
 	fb_puts_small("KEY1 OK", 7, 8, 3);
 	if (badge_cfg.ble_always_on)
@@ -1149,10 +1228,17 @@ void gs_request_bootloader(void)
 		jump_to_bootloader();
 }
 
+void gs_request_stat(void)
+{
+	if (common_taskid != INVALID_TASK_ID)
+		tmos_set_event(common_taskid, GS_STAT);
+}
+
 void handle_after_rx()
 {
     if (common_taskid == INVALID_TASK_ID)
         return; // still booting, the message is loaded from flash anyway
+    charging_dismiss();
     is_play_sequentially = 1; // show all parts of the new message
     if (badge_cfg.reset_rx) {
         SYS_ResetExecute();
@@ -1234,6 +1320,7 @@ int main()
 	game_init();
 	flappy_init();
 	pong_init();
+	ble_link_init();
 	stop_all_animation();
 
 	if (badge_cfg.ble_always_on) {
@@ -1242,6 +1329,7 @@ int main()
 		mode = MENU;
 		disp_menu();
 	}
+	charging_init(enter_charging_mode, exit_charging_mode);
 	while (1) {
 		TMOS_SystemProcess();
 		watchdog_feed();

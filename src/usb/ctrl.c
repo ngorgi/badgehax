@@ -8,8 +8,11 @@ extern void (*if_handlers[])(USB_SETUP_REQ *request);
 extern void (*ep_handlers[])();
 
 void handle_devreq(USB_SETUP_REQ *request);
+extern void usb_clear_config(void);
+extern uint8_t usb_is_configured(void);
 
 static uint8_t address;
+static volatile uint8_t usb_suspended;
 
 /* EP0 + EP4(IN + OUT) */
 __attribute__((aligned(4))) uint8_t ep0buf[64 + 64 + 64];
@@ -97,6 +100,8 @@ static void route_enpoints()
 static void handle_busReset()
 {
 	_TRACE();
+	usb_suspended = 0;
+	usb_clear_config();
 	R8_USB_DEV_AD = 0;
 	R8_UEP0_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK;
 	R8_UEP1_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK;
@@ -112,11 +117,16 @@ static void handle_powerChange()
 {
 	_TRACE();
 	if (R8_USB_MIS_ST & RB_UMS_SUSPEND) {
-		;// suspend
+		usb_suspended = 1; // suspend
 	}
 	else {
-		;// resume
+		usb_suspended = 0; // resume
 	}
+}
+
+uint8_t usb_is_connected(void)
+{
+	return usb_is_configured() && !usb_suspended && !(R8_USB_MIS_ST & RB_UMS_SUSPEND);
 }
 
 __INTERRUPT
@@ -128,6 +138,7 @@ void USB_IRQHandler(void) {
 	print_intflag_reg();
 
 	if (intflag & RB_UIF_TRANSFER) {
+		usb_suspended = 0;
 		PRINT("usb: RX Length reg: %d\n", R8_USB_RX_LEN);
 		print_status_reg();
 

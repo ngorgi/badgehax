@@ -151,12 +151,22 @@ static void dev_setAddress(USB_SETUP_REQ *request)
 }
 
 // For now, multiple configuration is not supported
-static uint8_t devcfg;
+static volatile uint8_t devcfg;
+
+void usb_clear_config(void)
+{
+	devcfg = 0;
+}
+
+uint8_t usb_is_configured(void)
+{
+	return devcfg != 0;
+}
 
 static void dev_getConfig(USB_SETUP_REQ *request)
 {
 	_TRACE();
-	ctrl_start_load_block(&devcfg, 1);
+	ctrl_start_load_block((void *)&devcfg, 1);
 }
 
 static void dev_setConfig(USB_SETUP_REQ *request)

@@ -226,6 +226,7 @@ static int setup_scan_rsp(char *name, uint8_t len)
 static void gap_init()
 {
 	GAPRole_PeripheralInit();
+	GAPRole_CentralInit(); /* must run before PeripheralStartDevice() calls GAP_DeviceInit() */
 
 	uint16_t min_interval = 6;
 	uint16_t max_interval = 500;
@@ -267,4 +268,143 @@ void peripheral_init()
 	gap_init();
 
 	GAPRole_PeripheralStartDevice(taskid, &bond_managers, &gap_handlers);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Badge-to-badge BLE beacon TX + passive observer scan (ARC / KOI POND)     */
+/* ------------------------------------------------------------------------- */
+static uint8 link_central_taskid = INVALID_TASK_ID;
+static ble_link_rx_cb_t link_rx_cb = NULL;
+static uint8_t link_scanning = 0;
+static uint32_t link_rx_all_cnt = 0;
+static uint32_t link_rx_bl_cnt = 0;
+static uint8_t link_last_disc_rc = 0xFF;
+static uint8_t link_last_adv_rc = 0xFF;
+
+static void link_central_event_cb(gapRoleEvent_t *pEvent)
+{
+	if (!pEvent)
+		return;
+
+	if (pEvent->gap.opcode == GAP_DEVICE_INFO_EVENT) {
+		link_rx_all_cnt++;
+		const uint8_t *d = pEvent->deviceInfo.pEvtData;
+		uint8_t dlen = pEvent->deviceInfo.dataLen;
+		uint8_t i = 0;
+		while (i + 1 < dlen) {
+			uint8_t ad_len = d[i];
+			if (ad_len == 0 || (uint16_t)i + 1u + ad_len > dlen)
+				break;
+			uint8_t ad_type = d[i + 1];
+			if (ad_type == GAP_ADTYPE_MANUFACTURER_SPECIFIC && ad_len >= 5) {
+				const uint8_t *m = d + i + 2;
+				if (m[0] == 0xFF && m[1] == 0xFF && m[2] == 'B' && m[3] == 'L') {
+					link_rx_bl_cnt++;
+					if (link_rx_cb)
+						link_rx_cb(pEvent->deviceInfo.addr,
+						           pEvent->deviceInfo.rssi,
+						           m + 2,
+						           (uint8_t)(ad_len - 3));
+				}
+			}
+			i += (uint8_t)(1 + ad_len);
+		}
+	} else if (pEvent->gap.opcode == GAP_DEVICE_DISCOVERY_EVENT) {
+		if (link_scanning)
+			link_last_disc_rc = GAPRole_CentralStartDiscovery(DEVDISC_MODE_ALL, FALSE, FALSE);
+	}
+}
+
+static gapCentralRoleCB_t link_central_cbs = {
+	NULL,
+	link_central_event_cb,
+	NULL,
+};
+
+static uint16 link_central_task(uint8 task_id, uint16 events)
+{
+	(void)task_id;
+	if (events & SYS_EVENT_MSG) {
+		uint8 *pMsg = tmos_msg_receive(link_central_taskid);
+		if (pMsg)
+			tmos_msg_deallocate(pMsg);
+		return events ^ SYS_EVENT_MSG;
+	}
+	return 0;
+}
+
+void ble_link_radio_init(ble_link_rx_cb_t cb)
+{
+	link_rx_cb = cb;
+	link_central_taskid = TMOS_ProcessEventRegister(link_central_task);
+
+	GAP_SetParamValue(TGAP_DISC_SCAN, 0);          /* continuous scanning */
+	GAP_SetParamValue(TGAP_DISC_SCAN_INT, 48);     /* 30 ms */
+	GAP_SetParamValue(TGAP_DISC_SCAN_WIND, 32);    /* 20 ms */
+	GAP_SetParamValue(TGAP_FILTER_ADV_REPORTS, FALSE);
+
+	GAPRole_CentralStartDevice(link_central_taskid, NULL, &link_central_cbs);
+}
+
+static uint8_t link_set_adv_payload(const uint8_t *payload, uint8_t len)
+{
+	uint8_t buf[31];
+	if (len > 24)
+		len = 24;
+	buf[0] = 0x02;
+	buf[1] = GAP_ADTYPE_FLAGS;
+	buf[2] = GAP_ADTYPE_FLAGS_GENERAL | GAP_ADTYPE_FLAGS_BREDR_NOT_SUPPORTED;
+	buf[3] = (uint8_t)(len + 3);
+	buf[4] = GAP_ADTYPE_MANUFACTURER_SPECIFIC;
+	buf[5] = 0xFF;
+	buf[6] = 0xFF;
+	tmos_memcpy(buf + 7, payload, len);
+	return GAPRole_SetParameter(GAPROLE_ADVERT_DATA, (uint8_t)(7 + len), buf);
+}
+
+void ble_link_radio_start(const uint8_t *payload, uint8_t len)
+{
+	uint8 en = TRUE;
+
+	link_rx_all_cnt = 0;
+	link_rx_bl_cnt = 0;
+	GAP_SetParamValue(TGAP_DISC_ADV_INT_MIN, 48); /* 30 ms */
+	GAP_SetParamValue(TGAP_DISC_ADV_INT_MAX, 64); /* 40 ms */
+	link_last_adv_rc = link_set_adv_payload(payload, len);
+	GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8), &en);
+
+	link_scanning = 1;
+	link_last_disc_rc = GAPRole_CentralStartDiscovery(DEVDISC_MODE_ALL, FALSE, FALSE);
+}
+
+void ble_link_radio_update(const uint8_t *payload, uint8_t len)
+{
+	if (!link_scanning)
+		return;
+	link_last_adv_rc = link_set_adv_payload(payload, len);
+}
+
+void ble_link_radio_stop(void)
+{
+	uint8 e = badge_cfg.ble_always_on ? TRUE : FALSE;
+
+	link_scanning = 0;
+	GAPRole_CentralCancelDiscovery();
+	GAP_SetParamValue(TGAP_DISC_ADV_INT_MIN, MIN_ADV_INTERVAL);
+	GAP_SetParamValue(TGAP_DISC_ADV_INT_MAX, MAX_ADV_INTERVAL);
+	GAPRole_SetParameter(GAPROLE_ADVERT_DATA, sizeof(advertData), advertData);
+	GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8), &e);
+}
+
+void ble_link_radio_stats(uint32_t *all_rx, uint32_t *bl_rx, uint8_t *disc_rc, uint8_t *adv_rc)
+{
+	if (all_rx) *all_rx = link_rx_all_cnt;
+	if (bl_rx) *bl_rx = link_rx_bl_cnt;
+	if (disc_rc) *disc_rc = link_last_disc_rc;
+	if (adv_rc) *adv_rc = link_last_adv_rc;
+}
+
+void ble_link_get_mac(uint8_t mac[6])
+{
+	GetMACAddress(mac);
 }

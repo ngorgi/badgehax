@@ -1,11 +1,23 @@
 #ifndef __BLE_SETUP_H__
 #define __BLE_SETUP_H__
 
+#include <stdint.h>
+
+typedef void (*ble_link_rx_cb_t)(const uint8_t addr[6], int8_t rssi,
+                                 const uint8_t *payload, uint8_t len);
+
 void tmos_clockInit(void);
 void ble_hardwareInit(void);
 void peripheral_init(void);
 
 void ble_enable_advertise();
 void ble_disable_advertise();
+
+void ble_link_radio_init(ble_link_rx_cb_t cb);
+void ble_link_radio_start(const uint8_t *payload, uint8_t len);
+void ble_link_radio_update(const uint8_t *payload, uint8_t len);
+void ble_link_radio_stop(void);
+void ble_link_radio_stats(uint32_t *all_rx, uint32_t *bl_rx, uint8_t *disc_rc, uint8_t *adv_rc);
+void ble_link_get_mac(uint8_t mac[6]);
 
 #endif /* __BLE_SETUP_H__ */

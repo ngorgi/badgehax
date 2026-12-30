@@ -1,0 +1,899 @@
+#include <stdint.h>
+#include <string.h>
+
+#include "CH58x_common.h"
+#include "CH58xBLE_LIB.h"
+
+#include "blelink.h"
+#include "ble/setup.h"
+#include "button.h"
+#include "gsanim.h"
+#include "leddrv.h"
+
+#define EVT_FRAME_TICK   (1 << 0)
+#define EVT_BEACON_TICK  (1 << 1)
+
+#define FRAME_PERIOD_MS  (33)   /* ~30 FPS */
+#define BEACON_PERIOD_MS (100)  /* refresh ADV payload every 100 ms */
+#define PEER_TIMEOUT_MS  (2500) /* drop unseen peers after 2.5 s */
+#define MS_TO_TMOS(ms)   ((uint32_t)(ms) * 1000u / 625u)
+
+#define MAX_RIPPLES      (3)
+#define SLOT_HUD_FRAMES  (32)   /* ~1 s subtle slot indicator after change */
+
+#define BEZEL_GAP_PX     (3)                       /* 1.5 px bezel per badge edge */
+#define SLOT_STRIDE_Y    (LED_ROWS + BEZEL_GAP_PX) /* 14 rows per stacked badge */
+#define ARC_STRIDE_X     (LED_COLS + BEZEL_GAP_PX) /* 47 cols between side-by-side badges */
+
+/* From main.c */
+extern volatile uint8_t fb_grayscale;
+
+/* 64-entry sine LUT in Flash (.rodata): range -127..127 (0 bytes RAM) */
+static const int8_t sin64[64] = {
+	   0,   12,   25,   37,   49,   60,   71,   81,
+	  90,   98,  106,  112,  117,  122,  125,  126,
+	 127,  126,  125,  122,  117,  112,  106,   98,
+	  90,   81,   71,   60,   49,   37,   25,   12,
+	   0,  -12,  -25,  -37,  -49,  -60,  -71,  -81,
+	 -90,  -98, -106, -112, -117, -122, -125, -126,
+	-127, -126, -125, -122, -117, -112, -106,  -98,
+	 -90,  -81,  -71,  -60,  -49,  -37,  -25,  -12,
+};
+
+static inline int8_t isin64(int idx)
+{
+	return sin64[idx & 63];
+}
+
+static inline int8_t icos64(int idx)
+{
+	return sin64[(idx + 16) & 63];
+}
+
+/* Linearly interpolated sine: 1024 steps/cycle, returns -2032..2032 (~+-127<<4) */
+static int isin1024(int ang)
+{
+	unsigned int u = (unsigned int)ang;
+	int idx = (int)((u >> 4) & 63u);
+	int frac = (int)(u & 15u);
+	int a = sin64[idx];
+	int b = sin64[(idx + 1) & 63];
+	return (a << 4) + (b - a) * frac;
+}
+
+static uint16_t isqrt_u32(uint32_t x)
+{
+	uint32_t r = 0;
+	uint32_t bit = 1u << 14;
+	while (bit > x)
+		bit >>= 2;
+	while (bit != 0) {
+		if (x >= r + bit) {
+			x -= r + bit;
+			r = (r >> 1) + bit;
+		} else {
+			r >>= 1;
+		}
+		bit >>= 2;
+	}
+	return (uint16_t)r;
+}
+
+static uint32_t hash32(uint32_t x)
+{
+	x ^= x >> 16;
+	x *= 0x7feb352du;
+	x ^= x >> 15;
+	x *= 0x846ca68bu;
+	x ^= x >> 16;
+	return x;
+}
+
+typedef struct {
+	uint8_t  addr[6];
+	uint8_t  active;
+	uint8_t  last_surge_seq;
+	uint8_t  last_ripple_seq;
+	uint8_t  pad;
+	int16_t  rssi_q4;      /* EMA-smoothed RSSI * 16 */
+	uint32_t last_seen_ms;
+} ble_peer_t;
+
+typedef struct {
+	uint8_t  active;
+	uint8_t  x;
+	uint8_t  y;
+	uint8_t  age;
+} ripple_t;
+
+static tmosTaskID link_taskid = INVALID_TASK_ID;
+static uint8_t  my_mac[6];
+static uint8_t  active_mode;
+static uint8_t  tx_seq;
+static uint32_t sim_tick;
+static uint32_t sim_ms;
+
+static ble_peer_t peers[BLELINK_MAX_PEERS];
+static uint8_t  leader_mac[6];
+static uint8_t  total_units = 1;
+static uint8_t  base_slot = 0;
+static uint8_t  slot_offset = 0;
+static uint8_t  last_total_units = 1;
+static uint8_t  slot_hud_timer = 0;
+
+/* ARC state */
+static uint8_t  arc_flip = 0;
+static uint8_t  surge_seq = 0;
+static uint8_t  surge_timer = 0;
+static uint8_t  arc_prox = 0;      /* 0..255 proximity from strongest peer RSSI */
+static int8_t   strongest_rssi = -127;
+
+/* KOI state */
+static uint8_t  ripple_seq = 0;
+static uint8_t  last_rx_ripple_x = 22;
+static uint8_t  last_rx_ripple_y = 5;
+static ripple_t ripples[MAX_RIPPLES];
+
+static void set_max(uint8_t buf[LED_ROWS][LED_COLS], int x, int y, int v)
+{
+	if (x < 0 || x >= LED_COLS || y < 0 || y >= LED_ROWS || v <= 0)
+		return;
+	if (v > 15)
+		v = 15;
+	if (v > buf[y][x])
+		buf[y][x] = (uint8_t)v;
+}
+
+static void add_clamped(uint8_t buf[LED_ROWS][LED_COLS], int x, int y, int v)
+{
+	if (x < 0 || x >= LED_COLS || y < 0 || y >= LED_ROWS || v <= 0)
+		return;
+	int nv = (int)buf[y][x] + v;
+	buf[y][x] = (uint8_t)(nv > 15 ? 15 : nv);
+}
+
+static void splat_soft(uint8_t buf[LED_ROWS][LED_COLS], int x_q4, int y_q4,
+                       int radius_q4, int peak, int is_add)
+{
+	int x0 = (x_q4 - radius_q4) >> 4;
+	int x1 = ((x_q4 + radius_q4) >> 4) + 1;
+	int y0 = (y_q4 - radius_q4) >> 4;
+	int y1 = ((y_q4 + radius_q4) >> 4) + 1;
+	int r2 = radius_q4 * radius_q4;
+	if (r2 <= 0)
+		return;
+
+	if (x0 < 0) x0 = 0;
+	if (x1 >= LED_COLS) x1 = LED_COLS - 1;
+	if (y0 < 0) y0 = 0;
+	if (y1 >= LED_ROWS) y1 = LED_ROWS - 1;
+
+	for (int y = y0; y <= y1; y++) {
+		int dy = (y << 4) - y_q4;
+		int dy2 = dy * dy;
+		for (int x = x0; x <= x1; x++) {
+			int dx = (x << 4) - x_q4;
+			int d2 = dx * dx + dy2;
+			if (d2 >= r2)
+				continue;
+			int w = r2 - d2;
+			/* Quadratic falloff (smooth glowing core) */
+			int v = (peak * w) / r2;
+			if (is_add)
+				add_clamped(buf, x, y, v);
+			else
+				set_max(buf, x, y, v);
+		}
+	}
+}
+
+static void pack_4bpp(const uint8_t buf[LED_ROWS][LED_COLS], uint8_t out[GS_FRAME_BYTES])
+{
+	for (int y = 0; y < LED_ROWS; y++) {
+		uint8_t *row = out + y * (LED_COLS / 2);
+		for (int x = 0; x < LED_COLS; x += 2) {
+			row[x >> 1] = (uint8_t)((buf[y][x] & 0x0F) | ((buf[y][x + 1] & 0x0F) << 4));
+		}
+	}
+}
+
+static int mac_cmp(const uint8_t a[6], const uint8_t b[6])
+{
+	for (int i = 0; i < 6; i++) {
+		if (a[i] != b[i])
+			return (int)a[i] - (int)b[i];
+	}
+	return 0;
+}
+
+static uint8_t current_slot(void)
+{
+	if (total_units == 0)
+		return 0;
+	return (uint8_t)((base_slot + slot_offset) % total_units);
+}
+
+static void spawn_ripple(uint8_t x, uint8_t y)
+{
+	for (int i = 0; i < MAX_RIPPLES; i++) {
+		if (!ripples[i].active) {
+			ripples[i].active = 1;
+			ripples[i].x = x;
+			ripples[i].y = y;
+			ripples[i].age = 0;
+			return;
+		}
+	}
+	/* Overwrite oldest ripple */
+	int oldest = 0;
+	for (int i = 1; i < MAX_RIPPLES; i++) {
+		if (ripples[i].age > ripples[oldest].age)
+			oldest = i;
+	}
+	ripples[oldest].active = 1;
+	ripples[oldest].x = x;
+	ripples[oldest].y = y;
+	ripples[oldest].age = 0;
+}
+
+static void recompute_topology(void)
+{
+	uint8_t count = 1;
+	uint8_t rank = 0;
+	int16_t best_rssi_q4 = -127 * 16;
+
+	memcpy(leader_mac, my_mac, 6);
+
+	for (int i = 0; i < BLELINK_MAX_PEERS; i++) {
+		if (!peers[i].active)
+			continue;
+		if ((int32_t)(sim_ms - peers[i].last_seen_ms) > PEER_TIMEOUT_MS) {
+			peers[i].active = 0;
+			continue;
+		}
+		count++;
+		if (mac_cmp(peers[i].addr, my_mac) < 0)
+			rank++;
+		if (mac_cmp(peers[i].addr, leader_mac) < 0)
+			memcpy(leader_mac, peers[i].addr, 6);
+		if (peers[i].rssi_q4 > best_rssi_q4)
+			best_rssi_q4 = peers[i].rssi_q4;
+	}
+
+	total_units = count;
+	base_slot = rank;
+	if (slot_offset >= total_units)
+		slot_offset = 0;
+
+	if (total_units != last_total_units) {
+		last_total_units = total_units;
+		if (active_mode == BLELINK_KOI)
+			slot_hud_timer = SLOT_HUD_FRAMES;
+	}
+
+	if (count > 1) {
+		int8_t rssi = (int8_t)(best_rssi_q4 >> 4);
+		strongest_rssi = rssi;
+		/* Map -88..-38 dBm -> 0..255 */
+		int target = ((int)rssi + 88) * 255 / 50;
+		if (target < 0) target = 0;
+		if (target > 255) target = 255;
+		arc_prox = (uint8_t)(((uint16_t)arc_prox * 3u + (uint16_t)target) >> 2);
+	} else {
+		strongest_rssi = -127;
+		arc_prox = (uint8_t)(((uint16_t)arc_prox * 7u) >> 3);
+	}
+}
+
+static void build_beacon(ble_link_pkt_t *pkt)
+{
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->magic[0] = 'B';
+	pkt->magic[1] = 'L';
+	pkt->mode = active_mode;
+	pkt->seq = ++tx_seq;
+	pkt->sim_tick = sim_tick;
+	pkt->slot_hint = current_slot();
+	if (active_mode == BLELINK_ARC) {
+		pkt->flags = surge_timer > 0 ? 1u : 0u;
+		pkt->param0 = surge_seq;
+		pkt->param1 = arc_flip;
+	} else if (active_mode == BLELINK_KOI) {
+		pkt->flags = ripple_seq ? 2u : 0u;
+		pkt->param0 = last_rx_ripple_x;
+		pkt->param1 = last_rx_ripple_y;
+		pkt->ripple_seq = ripple_seq;
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* Effect 1: Plasma / Magnetic Arc (RSSI-driven)                             */
+/* ------------------------------------------------------------------------- */
+static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
+{
+	memset(buf, 0, LED_ROWS * LED_COLS);
+
+	int prox = arc_prox;
+	if (surge_timer > 0) {
+		int boost = (int)surge_timer * 14;
+		prox = prox + boost;
+		if (prox > 255) prox = 255;
+	}
+
+	/* Lower-MAC badge is on the left (facing right, x=43); higher-MAC on the right (x=47). */
+	int face_right = (base_slot == 0) ^ (arc_flip != 0);
+	int edge_x = face_right ? (LED_COLS - 1) : 0;
+	int dir = face_right ? -1 : 1; /* inward direction */
+	int win_x0_q4 = face_right ? 0 : (ARC_STRIDE_X << 4);
+	int total_w_q4 = (LED_COLS + ARC_STRIDE_X) << 4; /* 0..43, bezel 44..46, 47..90 */
+
+	/* Shared vertical bridge anchor drifting smoothly across y = 2..8 */
+	int bridge_y_q4 = (5 << 4) + (isin1024((int)sim_tick * 7) * 48) / 2032;
+
+	/* Plasma pulses travelling across the unified 2-badge horizontal span (incl. 3-px bezel) */
+	for (int e = 0; e < 7; e++) {
+		int speed = (e & 1) ? 14 : 22;
+		int ex_world_q4 = (int)((sim_tick * (uint32_t)speed + (uint32_t)e * 211u) % (uint32_t)total_w_q4);
+		if (e & 2)
+			ex_world_q4 = (total_w_q4 - 1) - ex_world_q4;
+		int ex_local_q4 = ex_world_q4 - win_x0_q4;
+		if (ex_local_q4 < -32 || ex_local_q4 > ((LED_COLS + 2) << 4))
+			continue;
+		int ey_q4 = bridge_y_q4 + (isin64((int)(sim_tick / 2u) + e * 11 + (ex_world_q4 >> 6)) * 28) / 127;
+		int b = 4 + (prox >> 5);
+		splat_soft(buf, ex_local_q4, ey_q4, 22, b, 1);
+	}
+
+	/* Facing-edge magnetic corona blooming inward from the bezel bridge anchor */
+	int corona_len = 5 + (prox * 20) / 255;
+	int corona_peak = 3 + (prox * 12) / 255;
+	for (int d = 0; d < corona_len && d < LED_COLS; d++) {
+		int x = edge_x + dir * d;
+		int gap_d = d + 2; /* distance from bezel center (45) */
+		int falloff = (corona_len - d) * (corona_len - d);
+		int denom = corona_len * corona_len;
+		int base_v = (corona_peak * falloff) / denom;
+		for (int y = 0; y < LED_ROWS; y++) {
+			int dy_q4 = (y << 4) - bridge_y_q4;
+			int dy_px = dy_q4 >> 4;
+			int y_att = 100 - dy_px * dy_px * 3;
+			if (y_att < 25) y_att = 25;
+			int shimmer = 100 + (isin64((int)sim_tick + y * 5 + gap_d * 4) >> 3);
+			int v = (base_v * y_att * shimmer) / 10000;
+			add_clamped(buf, x, y, v);
+		}
+	}
+
+	/* 3 curved magnetic field tendrils pinching into the shared bezel bridge point */
+	int tendril_reach = 8 + (prox * 32) / 255;
+	for (int t = 0; t < 3; t++) {
+		int base_y_q4 = (2 + t * 3) << 4;
+		int amp = (t == 1) ? 10 : 18;
+		for (int s = 0; s <= tendril_reach && s < LED_COLS; s++) {
+			int x = edge_x + dir * s;
+			int gap_d = s + 2;
+			int frac = (s << 8) / (tendril_reach ? tendril_reach : 1);
+			int sway = (isin64((int)(sim_tick * 2u) + gap_d * 3 + t * 21) * amp) >> 7;
+			/* Pinch to bridge_y_q4 right at the 3-px bezel gap; fan out inward */
+			int pull_y = bridge_y_q4 + ((base_y_q4 - bridge_y_q4) * frac) / 256;
+			int y_q4 = pull_y + (sway * (64 + frac)) / 320;
+			int fade = ((256 - frac) * (4 + (prox * 11) / 255)) >> 8;
+			splat_soft(buf, x << 4, y_q4, 18, fade, 0);
+		}
+	}
+
+	/* Hot-spot discharge glowing directly on the facing edge at bridge_y */
+	if (prox > 30)
+		splat_soft(buf, edge_x << 4, bridge_y_q4, 24, 3 + (prox * 12) / 255, 1);
+
+	/* Crackling lightning arcs synchronized at bridge_y across the 3-px bezel gap */
+	int arc_chance = prox > 120 ? (prox - 100) : 0;
+	if (surge_timer > 0)
+		arc_chance = 255;
+	if (arc_chance > 0) {
+		uint32_t seed = hash32((sim_tick / 2u) * 2654435761u);
+		int num_bolts = (arc_chance > 130) ? 2 : 1;
+		int anchor_y = (bridge_y_q4 + 8) >> 4;
+		if (anchor_y < 1) anchor_y = 1;
+		if (anchor_y > LED_ROWS - 2) anchor_y = LED_ROWS - 2;
+		for (int b = 0; b < num_bolts; b++) {
+			uint32_t bs = hash32(seed + (uint32_t)b * 7919u);
+			if ((bs & 255u) > (uint32_t)(arc_chance + 60))
+				continue;
+			int reach = 14 + (arc_chance * 29) / 255;
+			if (reach > LED_COLS - 1) reach = LED_COLS - 1;
+			int cur_y = anchor_y;
+			for (int d = 0; d <= reach; d++) {
+				int x = edge_x + dir * d;
+				int core = 15 - (d * 6) / (reach + 1);
+				int halo = core / 2;
+				set_max(buf, x, cur_y, core);
+				set_max(buf, x, cur_y - 1, halo);
+				set_max(buf, x, cur_y + 1, halo);
+				if (d > 0 && (d & 1) == 0) {
+					uint32_t step = hash32(bs + (uint32_t)(d + 2) * 131u);
+					int dy = (int)(step % 3u) - 1;
+					cur_y += dy;
+					if (cur_y < 1) cur_y = 1;
+					if (cur_y > LED_ROWS - 2) cur_y = LED_ROWS - 2;
+				}
+			}
+			/* Soft impact glow at tip */
+			int tip_x = edge_x + dir * reach;
+			splat_soft(buf, tip_x << 4, cur_y << 4, 28, 10, 1);
+		}
+	}
+
+	/* Tiny status pulse in far corner when no peer is in range */
+	if (total_units == 1) {
+		int far_x = face_right ? 1 : (LED_COLS - 2);
+		int p = 3 + ((isin64((int)sim_tick) + 127) * 6) / 254;
+		set_max(buf, far_x, 1, p);
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* Effect 2: Bounded-Tank Multi-Badge Koi Pond (3-px bezel gap between units) */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+	int8_t   vx;        /* horizontal angular speed (steps/tick of 1024) */
+	int8_t   vy;        /* vertical angular speed (steps/tick of 1024) */
+	int16_t  px;        /* horizontal phase */
+	int16_t  py;        /* vertical phase */
+	int16_t  px2;       /* second-harmonic phase for organic figure-8 turns */
+	uint8_t  phase;     /* body swish phase */
+	uint8_t  calico;    /* pattern bitmask */
+} koi_cfg_t;
+
+static const koi_cfg_t koi_defs[4] = {
+	{  5,  11,   0,   0, 128,  0, 0x2A },
+	{ -6,  13, 340, 420, 512, 23, 0x4C },
+	{  4,  -9, 700, 780, 256, 41, 0x16 },
+	{ -5, -12, 180, 220, 768, 55, 0x34 },
+};
+
+/* Deterministic bounded-tank trajectory (Q4 pixels) with prominent vertical weaving */
+static void koi_pos_q4(int k, int tick, int tank_h_q4, int *ox, int *oy)
+{
+	const koi_cfg_t *kc = &koi_defs[k];
+	int x_mid_q4 = 344; /* 21.5 px */
+	int x_amp_q4 = 272; /* +-17.0 px -> stays strictly in [4.5..38.5] */
+
+	int margin_y = (tank_h_q4 <= (LED_ROWS << 4)) ? 32 : 40;
+	int y_min_q4 = margin_y;
+	int y_max_q4 = (tank_h_q4 - 16) - margin_y;
+	if (y_max_q4 < y_min_q4) {
+		y_min_q4 = (tank_h_q4 - 16) >> 1;
+		y_max_q4 = y_min_q4;
+	}
+	int y_mid_q4 = (y_min_q4 + y_max_q4) >> 1;
+	int y_amp_q4 = (y_max_q4 - y_min_q4) >> 1;
+
+	int ax = tick * (int)kc->vx + (int)kc->px;
+	int ay = tick * (int)kc->vy + (int)kc->py;
+
+	int sx = isin1024(ax) * 3 + isin1024(ax * 2 + (int)kc->px2);
+	*ox = x_mid_q4 + (sx * x_amp_q4) / (4 * 2032);
+	*oy = y_mid_q4 + (isin1024(ay) * y_amp_q4) / 2032;
+}
+
+static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
+{
+	memset(buf, 0, LED_ROWS * LED_COLS);
+
+	int n_units = total_units > 0 ? total_units : 1;
+	int slot = current_slot();
+	/* Account for 3-px bezel gap (1.5 px per badge edge): 11 solo, 25 for 2, 39 for 3... */
+	int tank_h = n_units * LED_ROWS + (n_units - 1) * BEZEL_GAP_PX;
+	int tank_h_q4 = tank_h << 4;
+	int win_y0 = slot * SLOT_STRIDE_Y;
+	int win_y0_q4 = win_y0 << 4;
+	int t = (int)sim_tick;
+
+	/* Subtle seamless pond caustics across the entire virtual tank */
+	for (int y = 0; y < LED_ROWS; y++) {
+		int wy = win_y0 + y;
+		for (int x = 0; x < LED_COLS; x++) {
+			int w1 = isin64((x * 2) + wy * 3 + (t >> 2));
+			int w2 = icos64((x * 3) - wy * 2 - (t >> 3));
+			int c = (w1 + w2 + 254) * 3 / 508; /* 0..3 */
+			if (c > 0)
+				buf[y][x] = (uint8_t)c;
+		}
+	}
+
+	/* Expanding interactive water ripples (crossing the 3-px bezel gap!) */
+	for (int i = 0; i < MAX_RIPPLES; i++) {
+		if (!ripples[i].active)
+			continue;
+		int r_q4 = (int)ripples[i].age * 10 + 8;
+		int fade = 13 - ((int)ripples[i].age * 13) / 38;
+		if (fade <= 0)
+			continue;
+		int rx_q4 = (int)ripples[i].x << 4;
+		int ry_q4 = ((int)ripples[i].y << 4) - win_y0_q4;
+		for (int y = 0; y < LED_ROWS; y++) {
+			int dy = (y << 4) - ry_q4;
+			if (dy > r_q4 + 24 || dy < -(r_q4 + 24))
+				continue;
+			for (int x = 0; x < LED_COLS; x++) {
+				int dx = (x << 4) - rx_q4;
+				int dist = (int)isqrt_u32((uint32_t)(dx * dx + dy * dy));
+				int diff = dist - r_q4;
+				if (diff < 0) diff = -diff;
+				if (diff < 18) {
+					int v = (fade * (18 - diff)) / 18;
+					add_clamped(buf, x, y, v);
+				}
+			}
+		}
+	}
+
+	/* Scale fish count with tank size: 2 solo, 3 for 2-badge tank, 4 for 3+ */
+	int n_koi = (n_units == 1) ? 2 : (n_units == 2 ? 3 : 4);
+	for (int k = 0; k < n_koi; k++) {
+		const koi_cfg_t *kc = &koi_defs[k];
+
+		/* Head position & unit heading/normal for V-wake */
+		int hx_q4, hy_world_q4, hfx, hfy, hbx, hby;
+		koi_pos_q4(k, t, tank_h_q4, &hx_q4, &hy_world_q4);
+		koi_pos_q4(k, t + 1, tank_h_q4, &hfx, &hfy);
+		koi_pos_q4(k, t - 1, tank_h_q4, &hbx, &hby);
+		int htx = hfx - hbx;
+		int hty = hfy - hby;
+		int htlen = (int)isqrt_u32((uint32_t)(htx * htx + hty * hty));
+		if (htlen < 1) {
+			htx = 1;
+			hty = 0;
+			htlen = 1;
+		}
+		int hux_q4 = (htx * 16) / htlen;
+		int huy_q4 = (hty * 16) / htlen;
+		int hnx_q4 = (-hty * 16) / htlen;
+		int hny_q4 = (htx * 16) / htlen;
+
+		/* Gentle V-wake trailing behind the head along true 2D heading */
+		for (int w = 1; w <= 5; w++) {
+			int back = w * 18;
+			int spread = 10 + w * 8;
+			int wb = 5 - w;
+			if (wb <= 0)
+				continue;
+			int wbx = hx_q4 - (hux_q4 * back) / 16;
+			int wby = hy_world_q4 - (huy_q4 * back) / 16;
+			int sx = (hnx_q4 * spread) / 16;
+			int sy = (hny_q4 * spread) / 16;
+			splat_soft(buf, wbx - sx, (wby - sy) - win_y0_q4, 16, wb, 1);
+			splat_soft(buf, wbx + sx, (wby + sy) - win_y0_q4, 16, wb, 1);
+		}
+
+		/* Articulated 9-segment tangent-following body + pectoral fins & caudal fan */
+		for (int seg = 8; seg >= 0; seg--) {
+			int st = t - seg * 2;
+			int px, py, fx, fy, bx, by;
+			koi_pos_q4(k, st, tank_h_q4, &px, &py);
+			koi_pos_q4(k, st + 1, tank_h_q4, &fx, &fy);
+			koi_pos_q4(k, st - 1, tank_h_q4, &bx, &by);
+			int tx = fx - bx;
+			int ty = fy - by;
+			int tlen = (int)isqrt_u32((uint32_t)(tx * tx + ty * ty));
+			if (tlen < 1) {
+				tx = 1;
+				ty = 0;
+				tlen = 1;
+			}
+			int ux_q4 = (tx * 16) / tlen;
+			int uy_q4 = (ty * 16) / tlen;
+			int nx_q4 = (-ty * 16) / tlen;
+			int ny_q4 = (tx * 16) / tlen;
+
+			int swish = isin64((t * 3) / 2 - seg * 6 + kc->phase);
+			int amp = 2 + seg * 3;
+			int sx_q4 = px + (nx_q4 * swish * amp) / (127 * 16);
+			int sy_world_q4 = py + (ny_q4 * swish * amp) / (127 * 16);
+			int sy_local_q4 = sy_world_q4 - win_y0_q4;
+
+			if (sy_local_q4 < -48 || sy_local_q4 > (LED_ROWS << 4) + 48)
+				continue;
+
+			int radius_q4;
+			int bright;
+			if (seg == 0) {
+				radius_q4 = 24;
+				bright = 15; /* luminous nose */
+			} else if (seg <= 2) {
+				radius_q4 = 30 - seg * 2;
+				bright = 14 - (seg & 1);
+			} else if (seg <= 5) {
+				radius_q4 = 28 - seg * 2;
+				bright = ((kc->calico >> (seg - 2)) & 1) ? 11 : 15; /* calico crest */
+			} else if (seg == 6) {
+				radius_q4 = 20;
+				bright = 9;
+			} else {
+				/* Flowing translucent fanned caudal tail perpendicular to spine */
+				radius_q4 = 14 + (seg - 7) * 5;
+				bright = 7 - (seg - 7) * 2;
+				int fan = (seg - 6) * 14;
+				int fxo = (nx_q4 * fan) / 16;
+				int fyo = (ny_q4 * fan) / 16;
+				splat_soft(buf, sx_q4 - fxo, sy_local_q4 - fyo, 15, bright, 0);
+				splat_soft(buf, sx_q4 + fxo, sy_local_q4 + fyo, 15, bright, 0);
+			}
+
+			/* Pectoral fins flanking segment 2 along spine normal */
+			if (seg == 2) {
+				int fin_off = 26 + (isin64(t + kc->phase) * 5) / 127;
+				int fbx = sx_q4 - (ux_q4 * 6) / 16;
+				int fby = sy_local_q4 - (uy_q4 * 6) / 16;
+				int pxo = (nx_q4 * fin_off) / 16;
+				int pyo = (ny_q4 * fin_off) / 16;
+				splat_soft(buf, fbx - pxo, fby - pyo, 15, 6, 1);
+				splat_soft(buf, fbx + pxo, fby + pyo, 15, 6, 1);
+			}
+
+			splat_soft(buf, sx_q4, sy_local_q4, radius_q4, bright, 0);
+		}
+	}
+
+	/* Brief subtle slot-order dot bar on column 0 when peer count/slot changes */
+	if (slot_hud_timer > 0) {
+		slot_hud_timer--;
+		int shown = n_units < LED_ROWS ? n_units : LED_ROWS;
+		for (int i = 0; i < shown; i++) {
+			buf[i][0] = (uint8_t)(i == slot ? 15 : 3);
+		}
+	}
+}
+
+static void render_and_submit(void)
+{
+	uint8_t buf[LED_ROWS][LED_COLS];
+	uint8_t px[GS_FRAME_BYTES];
+
+	if (active_mode == BLELINK_ARC)
+		render_arc(buf);
+	else if (active_mode == BLELINK_KOI)
+		render_koi(buf);
+	else
+		return;
+
+	pack_4bpp(buf, px);
+	gs_commit_packed_frame(px);
+}
+
+static void on_key1(void)
+{
+	if (active_mode == BLELINK_ARC) {
+		arc_flip ^= 1;
+	} else if (active_mode == BLELINK_KOI) {
+		uint8_t rx = LED_COLS / 2;
+		uint8_t ry = (uint8_t)(current_slot() * SLOT_STRIDE_Y + LED_ROWS / 2);
+		ripple_seq++;
+		if (ripple_seq == 0)
+			ripple_seq = 1;
+		last_rx_ripple_x = rx;
+		last_rx_ripple_y = ry;
+		spawn_ripple(rx, ry);
+		ble_link_pkt_t pkt;
+		build_beacon(&pkt);
+		ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+	}
+}
+
+static void on_key2(void)
+{
+	if (active_mode == BLELINK_ARC) {
+		surge_seq++;
+		surge_timer = 14;
+		ble_link_pkt_t pkt;
+		build_beacon(&pkt);
+		ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+	} else if (active_mode == BLELINK_KOI) {
+		if (total_units > 1) {
+			slot_offset = (uint8_t)((slot_offset + 1) % total_units);
+			slot_hud_timer = SLOT_HUD_FRAMES;
+		}
+	}
+}
+
+static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
+{
+	(void)task_id;
+
+	if (events & EVT_FRAME_TICK) {
+		if (active_mode != BLELINK_NONE) {
+			sim_ms += FRAME_PERIOD_MS;
+			sim_tick++;
+			if (surge_timer > 0)
+				surge_timer--;
+			for (int i = 0; i < MAX_RIPPLES; i++) {
+				if (!ripples[i].active)
+					continue;
+				if (++ripples[i].age >= 38)
+					ripples[i].active = 0;
+			}
+			recompute_topology();
+			render_and_submit();
+			tmos_start_task(link_taskid, EVT_FRAME_TICK, MS_TO_TMOS(FRAME_PERIOD_MS));
+		}
+		return events ^ EVT_FRAME_TICK;
+	}
+
+	if (events & EVT_BEACON_TICK) {
+		if (active_mode != BLELINK_NONE) {
+			ble_link_pkt_t pkt;
+			build_beacon(&pkt);
+			ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+			tmos_start_task(link_taskid, EVT_BEACON_TICK, MS_TO_TMOS(BEACON_PERIOD_MS));
+		}
+		return events ^ EVT_BEACON_TICK;
+	}
+
+	return 0;
+}
+
+void ble_link_init(void)
+{
+	ble_link_get_mac(my_mac);
+	link_taskid = TMOS_ProcessEventRegister(ble_link_task);
+}
+
+void ble_link_start(uint8_t mode)
+{
+	if (mode != BLELINK_ARC && mode != BLELINK_KOI)
+		return;
+
+	ble_link_get_mac(my_mac);
+	memcpy(leader_mac, my_mac, 6);
+	memset(peers, 0, sizeof(peers));
+	memset(ripples, 0, sizeof(ripples));
+	active_mode = mode;
+	tx_seq = 0;
+	sim_tick = 0;
+	sim_ms = 0;
+	total_units = 1;
+	last_total_units = 1;
+	base_slot = 0;
+	slot_offset = 0;
+	slot_hud_timer = (mode == BLELINK_KOI) ? SLOT_HUD_FRAMES : 0;
+	arc_flip = 0;
+	surge_timer = 0;
+	arc_prox = 0;
+	strongest_rssi = -127;
+	ripple_seq = 0;
+
+	fb_grayscale = 0; /* load first frame directly into fb/fb_bcm */
+	render_and_submit();
+	fb_grayscale = 1;
+
+	btn_onOnePress(KEY1, on_key1);
+	btn_onOnePress(KEY2, on_key2);
+
+	ble_link_pkt_t pkt;
+	build_beacon(&pkt);
+	ble_link_radio_start((const uint8_t *)&pkt, sizeof(pkt));
+
+	if (link_taskid != INVALID_TASK_ID) {
+		tmos_start_task(link_taskid, EVT_FRAME_TICK, MS_TO_TMOS(FRAME_PERIOD_MS));
+		tmos_start_task(link_taskid, EVT_BEACON_TICK, MS_TO_TMOS(BEACON_PERIOD_MS));
+	}
+}
+
+void ble_link_stop(void)
+{
+	if (active_mode == BLELINK_NONE)
+		return;
+
+	active_mode = BLELINK_NONE;
+	if (link_taskid != INVALID_TASK_ID) {
+		tmos_stop_task(link_taskid, EVT_FRAME_TICK);
+		tmos_stop_task(link_taskid, EVT_BEACON_TICK);
+	}
+	ble_link_radio_stop();
+	memset(peers, 0, sizeof(peers));
+	total_units = 1;
+	base_slot = 0;
+	slot_offset = 0;
+	fb_grayscale = 0;
+}
+
+uint8_t ble_link_active(void)
+{
+	return active_mode;
+}
+
+void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
+                    const uint8_t *payload, uint8_t len)
+{
+	if (active_mode == BLELINK_NONE)
+		return;
+	if (len < sizeof(ble_link_pkt_t))
+		return;
+	if (mac_cmp(addr, my_mac) == 0)
+		return;
+
+	ble_link_pkt_t pkt;
+	memcpy(&pkt, payload, sizeof(pkt));
+	if (pkt.magic[0] != 'B' || pkt.magic[1] != 'L')
+		return;
+	if (pkt.mode != active_mode)
+		return;
+
+	/* Find existing peer or allocate free slot (or evict oldest) */
+	int idx = -1;
+	int oldest_idx = 0;
+	uint32_t oldest_age = 0;
+	for (int i = 0; i < BLELINK_MAX_PEERS; i++) {
+		if (peers[i].active && mac_cmp(peers[i].addr, addr) == 0) {
+			idx = i;
+			break;
+		}
+		if (!peers[i].active && idx < 0)
+			idx = i;
+		if (peers[i].active) {
+			uint32_t age = sim_ms - peers[i].last_seen_ms;
+			if (age >= oldest_age) {
+				oldest_age = age;
+				oldest_idx = i;
+			}
+		}
+	}
+	if (idx < 0)
+		idx = oldest_idx;
+
+	ble_peer_t *p = &peers[idx];
+	uint8_t is_new = !p->active || mac_cmp(p->addr, addr) != 0;
+	if (is_new) {
+		memcpy(p->addr, addr, 6);
+		p->active = 1;
+		p->rssi_q4 = (int16_t)rssi * 16;
+		p->last_surge_seq = pkt.param0;
+		p->last_ripple_seq = pkt.ripple_seq;
+	} else {
+		/* EMA smoothing: 3/4 old + 1/4 new */
+		p->rssi_q4 = (int16_t)(((int32_t)p->rssi_q4 * 3 + (int32_t)rssi * 16) / 4);
+	}
+	p->last_seen_ms = sim_ms;
+
+	recompute_topology();
+
+	/* Phase-lock animation clock strictly to the single leader (lowest MAC) */
+	if (base_slot > 0 && mac_cmp(addr, leader_mac) == 0) {
+		int32_t diff = (int32_t)(pkt.sim_tick - sim_tick);
+		if (diff > 6 || diff < -6)
+			sim_tick = pkt.sim_tick;
+		else if (diff > 0)
+			sim_tick++;
+		else if (diff < 0 && sim_tick > 0)
+			sim_tick--;
+	}
+
+	/* Handle synced events */
+	if (active_mode == BLELINK_ARC && !is_new) {
+		if ((pkt.flags & 1u) && pkt.param0 != p->last_surge_seq) {
+			p->last_surge_seq = pkt.param0;
+			surge_timer = 14;
+		}
+	} else if (active_mode == BLELINK_KOI && !is_new) {
+		if ((pkt.flags & 2u) && pkt.ripple_seq != p->last_ripple_seq) {
+			p->last_ripple_seq = pkt.ripple_seq;
+			spawn_ripple(pkt.param0, pkt.param1);
+		}
+	}
+}
+
+uint8_t ble_link_unit_count(void)
+{
+	return total_units;
+}
+
+uint8_t ble_link_my_slot(void)
+{
+	return current_slot();
+}
+
+int8_t ble_link_rssi_dbm(void)
+{
+	return strongest_rssi;
+}

@@ -12,5 +12,6 @@ int hiddev_tx_poll(uint8_t *buf, int len, uint16_t timeout_ms);
 void hiddev_onWrite(void (*cb)(uint8_t *buf, uint16_t len));
 
 void usb_start();
+uint8_t usb_is_connected(void);
 
 #endif /* __USB_H__ */
