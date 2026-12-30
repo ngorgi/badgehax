@@ -217,6 +217,8 @@ Badges run standalone on battery, locking animation clocks strictly to the lowes
 - **`OPTICAL` (experimental 2-badge optical scanner/display over 2 Mbps `RF_PHY`):** uses the bottom-row `PB19` charlieplexed LEDs as reverse-biased photodiodes illuminated by their flanking `20 mA` neighbor LEDs (purely optical — no capacitive touch or internal pull-down). One badge acts as the **SCANNER** (blanking its display while sweeping 22 bottom-row zones) and streams packed 4-bit zone deltas plus a weighted centroid over 2 Mbps `RF_PHY` to the **DISPLAY** badge, which renders a smoothed 64-level wave and top-row pointer caret.
   > **Honest caveat — this isn't all that great:** sensing through the plastic case with ordinary red LEDs as photodiodes gives a **weak, noisy, slow (~2 Hz)** signal restricted to the **bottom edge only**, and it drifts whenever ambient lighting or badge positioning changes, requiring frequent recalibration. Treat it as a quirky hardware experiment rather than a reliable touch sensor. For raw tuning/visualization over USB, use `PYTHONDONTWRITEBYTECODE=1 python3 tools/decay_viz.py --delta`.
 
+![Koi Pond demo across 3 badges](assets/koi-pond-demo.webp)
+
 | Mode | KEY1 (tap) | KEY2 (tap) | KEY1 (hold) | KEY2 (hold) |
 |---|---|---|---|---|
 | `ARC` | Flip facing edge | Synced plasma surge | — | Back to menu |
