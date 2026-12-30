@@ -128,13 +128,13 @@ static uint16_t my_slot_ver = 0;
 static uint8_t  last_total_units = 1;
 static uint8_t  slot_hud_timer = 0;
 
-/* ARC autoranging constants (Q4 dBm = dBm * 16) */
-#define ARC_INIT_MIN_Q4   (-88 * 16)
-#define ARC_INIT_MAX_Q4   (-70 * 16)
-#define ARC_MIN_SPAN_Q4   (16 * 16)  /* 16 dB minimum span so stationary noise never swings */
+/* ARC autoranging constants (Q4 dBm = dBm * 16), calibrated on 2440 MHz RF_PHY */
+#define ARC_INIT_MIN_Q4   (-87 * 16)
+#define ARC_INIT_MAX_Q4   (-71 * 16)
+#define ARC_MIN_SPAN_Q4   (12 * 16)  /* 12 dB minimum span for 1 dB-stable RF_PHY */
 #define ARC_ABS_MIN_Q4    (-100 * 16)
 #define ARC_ABS_MAX_Q4    (-30 * 16)
-#define ARC_MAX_FLOOR_Q4  (-76 * 16) /* max never relaxes below -76 dBm */
+#define ARC_MAX_FLOOR_Q4  (-73 * 16) /* max never relaxes below -73 dBm */
 
 /* ARC state */
 static uint8_t  arc_flip = 0;
@@ -412,27 +412,29 @@ static void recompute_topology(uint8_t do_relax)
 		if (r_q4 > ARC_ABS_MAX_Q4) r_q4 = ARC_ABS_MAX_Q4;
 		strongest_rssi = (int8_t)(r_q4 >> 4);
 
-		/* Fast outward expansion to track actual min/max RSSI */
+		/* Instant downward expansion; gentle upward slew ignores brief placement spikes */
 		if (r_q4 < arc_rssi_min_q4)
 			arc_rssi_min_q4 = r_q4;
 		if (r_q4 > arc_rssi_max_q4)
-			arc_rssi_max_q4 = r_q4;
+			arc_rssi_max_q4 = (int16_t)(arc_rssi_max_q4 + ((r_q4 - arc_rssi_max_q4 + 3) >> 2));
 
-		/* Gentle inward relaxation (~0.95 dB/s at 30 FPS) down to 16 dB min span */
+		/* Gentle inward relaxation (~0.95 dB/s at 30 FPS) down to 12 dB min span */
 		if (do_relax && ++arc_relax_div >= 2) {
 			arc_relax_div = 0;
-			if ((int)arc_rssi_max_q4 - (int)arc_rssi_min_q4 > ARC_MIN_SPAN_Q4) {
-				if (arc_rssi_max_q4 > r_q4 && arc_rssi_max_q4 > ARC_MAX_FLOOR_Q4)
-					arc_rssi_max_q4--;
-				if ((int)arc_rssi_max_q4 - (int)arc_rssi_min_q4 > ARC_MIN_SPAN_Q4
-				    && arc_rssi_min_q4 < r_q4)
-					arc_rssi_min_q4++;
+			if (arc_rssi_max_q4 > r_q4 && arc_rssi_max_q4 > ARC_MAX_FLOOR_Q4) {
+				arc_rssi_max_q4--;
+				if ((int)arc_rssi_max_q4 - (int)arc_rssi_min_q4 < ARC_MIN_SPAN_Q4
+				    && arc_rssi_min_q4 > ARC_ABS_MIN_Q4)
+					arc_rssi_min_q4--;
 			}
+			if ((int)arc_rssi_max_q4 - (int)arc_rssi_min_q4 > ARC_MIN_SPAN_Q4
+			    && arc_rssi_min_q4 < r_q4)
+				arc_rssi_min_q4++;
 		}
 
-		/* Map Q4 RSSI across [min..max-1dB] -> 0..255 for steady 100% at edge-to-edge */
+		/* Map Q4 RSSI across [min..max-1.5dB] -> 0..255 for steady 100% at edge-to-edge */
 		int span = (int)arc_rssi_max_q4 - (int)arc_rssi_min_q4;
-		int eff_span = span - 16;
+		int eff_span = span - 24;
 		if (eff_span < 16)
 			eff_span = 16;
 		int target = ((int)r_q4 - (int)arc_rssi_min_q4) * 255 / eff_span;
@@ -923,7 +925,7 @@ static void on_key2(void)
 		surge_timer = 14;
 		ble_link_pkt_t pkt;
 		build_beacon(&pkt);
-		ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+		ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
 	} else if (active_mode == BLELINK_KOI) {
 		koi_move_slot(0);
 	}
@@ -956,7 +958,10 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 		if (active_mode != BLELINK_NONE) {
 			ble_link_pkt_t pkt;
 			build_beacon(&pkt);
-			ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+			if (active_mode == BLELINK_ARC)
+				ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
+			else
+				ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
 			tmos_start_task(link_taskid, EVT_BEACON_TICK, MS_TO_TMOS(BEACON_PERIOD_MS));
 		}
 		return events ^ EVT_BEACON_TICK;
@@ -1011,7 +1016,10 @@ void ble_link_start(uint8_t mode)
 
 	ble_link_pkt_t pkt;
 	build_beacon(&pkt);
-	ble_link_radio_start((const uint8_t *)&pkt, sizeof(pkt));
+	if (mode == BLELINK_ARC)
+		ble_rf_link_start((const uint8_t *)&pkt, sizeof(pkt));
+	else
+		ble_link_radio_start((const uint8_t *)&pkt, sizeof(pkt));
 
 	if (link_taskid != INVALID_TASK_ID) {
 		tmos_start_task(link_taskid, EVT_FRAME_TICK, MS_TO_TMOS(FRAME_PERIOD_MS));
@@ -1024,12 +1032,16 @@ void ble_link_stop(void)
 	if (active_mode == BLELINK_NONE)
 		return;
 
+	uint8_t was_mode = active_mode;
 	active_mode = BLELINK_NONE;
 	if (link_taskid != INVALID_TASK_ID) {
 		tmos_stop_task(link_taskid, EVT_FRAME_TICK);
 		tmos_stop_task(link_taskid, EVT_BEACON_TICK);
 	}
-	ble_link_radio_stop();
+	if (was_mode == BLELINK_ARC)
+		ble_rf_link_stop();
+	else
+		ble_link_radio_stop();
 	memset(peers, 0, sizeof(peers));
 	total_units = 1;
 	base_slot = 0;

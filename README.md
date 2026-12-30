@@ -72,7 +72,7 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 - **USB CDC-ACM fixes** and static descriptor buffer (no heap `realloc()` exhaustion).
 - **Hands-free bootloader jump (`G16BOOT!`)**: flash new firmware over USB without holding `KEY2` after the initial install.
 - **Interactive webcam & video-to-badge GUI streamer** (`--webcam` / `--video` via [tools/webcam_gui.py](tools/webcam_gui.py)).
-- **Multi-badge BLE effects (`ARC` & `KOI POND`)** in the on-badge `GAMES` menu — standalone on battery with automatic peer discovery, **3-pixel bezel gap compensation** (`1.5 px` per badge edge), **RSSI min/max autoranging** for `ARC`, **distributed button-driven slot reordering** (Lamport-versioned BLE beacon negotiation), and a **3-second `#id/N` order overlay** whenever a badge joins or moves.
+- **Multi-badge wireless effects (`ARC` on 2 Mbps `RF_PHY` & `KOI POND` on BLE)** in the on-badge `GAMES` menu — standalone on battery with automatic peer discovery, **3-pixel bezel gap compensation** (`1.5 px` per badge edge), **spike-resistant RSSI autoranging** for `ARC` on fixed 2440 MHz `RF_PHY`, **distributed button-driven slot reordering** (Lamport-versioned BLE beacon negotiation), and a **3-second `#id/N` order overlay** whenever a badge joins or moves.
 - **4-bit grayscale USB charging progress screen** with animated battery bar, shimmer wave, pulsing bolt, and live percentage readout — persists until a button is pressed (or an incoming USB upload/stream takes over).
 - **`BT-PAIRING`-only Bluetooth security lockdown**: connectable BLE advertising is off by default and all GATT writes (`wang` messages and `NG` commands) are rejected outside the `BT-PAIRING` menu entry.
 - **66 rebuilt 4-bit sample GIF animations** in `tools/samples/` (all `44×11`, `120–128` frames, fitting inside Data-Flash).
@@ -81,7 +81,7 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 
 | Ref | Description |
 |---|---|
-| `4bit-grayscale` | Active branch: 4-bit (16-level) grayscale, ~99 Hz split-MSB BCM, `G16BOOT!` flashing, `--webcam`/`--video` GUI, multi-badge `ARC`/`KOI POND` BLE modes, persistent 4-bit charging screen, `BT-PAIRING`-only BLE lockdown, 66 4-bit sample GIFs. |
+| `4bit-grayscale` | Active branch: 4-bit (16-level) grayscale, ~99 Hz split-MSB BCM, `G16BOOT!` flashing, `--webcam`/`--video` GUI, multi-badge `ARC` (2 Mbps `RF_PHY`) / `KOI POND` (BLE) modes, persistent 4-bit charging screen, `BT-PAIRING`-only BLE lockdown, 66 4-bit sample GIFs. |
 | `4bit-v1` (tag) | Working 4-bit checkpoint before the ~99 Hz split-MSB BCM and `G16BOOT!` changes. |
 | `b1144c` | Working 2-bit (4-level) grayscale branch (`GM4A`/`GM4F`), based on upstream `fabi160704/badgemagic-firmware`. |
 
@@ -204,12 +204,12 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/samples/generate_all.py
 
 ---
 
-### 5. Multi-Badge BLE Modes (`GAMES` → `ARC` / `KOI POND`)
+### 5. Multi-Badge Wireless Modes (`GAMES` → `ARC` / `KOI POND`)
 
-Badges run standalone on battery using coexisting BLE Peripheral + Central advertising and passive scanning (`0xFFFF` `"BL"` manufacturer-data beacons), locking animation clocks strictly to the lowest-MAC leader and compensating for a **3-pixel physical bezel gap** (`1.5 px` per badge edge) between adjacent badges.
+Badges run standalone on battery, locking animation clocks strictly to the lowest-MAC leader and compensating for a **3-pixel physical bezel gap** (`1.5 px` per badge edge) between adjacent badges.
 
-- **`ARC` (side-by-side, RSSI-driven):** magnetic corona, tendrils, plasma pulses, and synchronized lightning bolts bridge across the horizontal bezel gap and intensify as badges approach. Automatic **RSSI min/max autoranging** starts at `-88..-70 dBm` (calibrated for handheld/tabletop distance), snaps outward immediately on stronger or weaker signals, and relaxes gently inward (~0.95 dB/s) down to a 16 dB minimum span with 1 dB top headroom so touching edge-to-edge holds steady full thunder.
-- **`KOI POND` (stacked vertically, auto-expands up to 8 badges):** articulated 4-bit koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` rows for 2 badges, `39` for 3, etc.) with tangent-following spines and vertical weaving across the 3-px bezel gap. Whenever a new device joins or positions change, every affected badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. Pressing **KEY1** or **KEY2** reorders the badge up or down in the stack, advertising the claimed `slot_hint`, `slot_ver`, and direction flag so all badges negotiate a conflict-free permutation automatically.
+- **`ARC` (side-by-side, RSSI-driven over 2 Mbps `RF_PHY`):** uses WCH's proprietary 2.4 GHz `RF_PHY` on a fixed **2440 MHz** channel (`~45–50 pkt/s`, ~1 dB RSSI stability — eliminating BLE 3-channel multipath bounce). Magnetic corona, tendrils, plasma pulses, and synchronized lightning bolts bridge across the horizontal bezel gap and intensify as badges approach. Automatic **RSSI min/max autoranging** starts at `-87..-71 dBm` (calibrated for far `-88..-85`, ~10 cm `-75`, edge-to-edge `-72..-71 dBm`), expands down immediately while slewing upward gently to ignore brief placement spikes, and relaxes inward (~0.95 dB/s) with a `12 dB` minimum span (`-73 dBm` max floor) and `1.5 dB` top headroom so touching edge-to-edge holds steady full thunder.
+- **`KOI POND` (stacked vertically, auto-expands up to 8 badges over BLE):** uses coexisting BLE Peripheral + Central advertising and passive scanning (`0xFFFF` `"BL"` manufacturer-data beacons). Articulated 4-bit koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` rows for 2 badges, `39` for 3, etc.) with tangent-following spines and vertical weaving across the 3-px bezel gap. Whenever a new device joins or positions change, every affected badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. Pressing **KEY1** or **KEY2** reorders the badge up or down in the stack, advertising the claimed `slot_hint`, `slot_ver`, and direction flag so all badges negotiate a conflict-free permutation automatically.
 
 | Mode | KEY1 (tap) | KEY2 (tap) | KEY1 (hold) | KEY2 (hold) |
 |---|---|---|---|---|

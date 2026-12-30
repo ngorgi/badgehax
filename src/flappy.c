@@ -1,4 +1,5 @@
 #include "flappy.h"
+#include "game.h"
 #include "leddrv.h"
 #include "CH58xBLE_LIB.h"
 #if HW_KEY_COUNT == 4
@@ -23,7 +24,6 @@
 #define TICK_ACCEL_MS   3      
 
 #define MS_TO_TMOS(ms)  ((uint32_t)(ms) * 1000 / 625)
-#define EVT_GAME_TICK   (1 << 0)
 
 // pipes
 typedef struct {
@@ -31,7 +31,6 @@ typedef struct {
     int gap_top;  
 } Pipe;
 
-static tmosTaskID  flappy_taskid = INVALID_TASK_ID;
 static uint16_t   *flappy_fb;
 
 static int   bird_y;    
@@ -81,7 +80,7 @@ static int random_gap(void)
 
 static void flappy_die(void)
 {
-    tmos_stop_task(flappy_taskid, EVT_GAME_TICK);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_FLAPPY_TICK);
 
     memset(flappy_fb, 0, LED_COLS * sizeof(uint16_t));
 
@@ -141,16 +140,12 @@ static void game_tick(void)
         }
     }
 
-    tmos_start_task(flappy_taskid, EVT_GAME_TICK, MS_TO_TMOS(tick_ms));
+    tmos_start_task(game_shared_taskid(), GAMES_EVT_FLAPPY_TICK, MS_TO_TMOS(tick_ms));
 }
 
-static uint16_t flappy_task(tmosTaskID id, uint16_t events)
+void flappy_on_tick(void)
 {
-    if (events & EVT_GAME_TICK) {
-        game_tick();
-        return events ^ EVT_GAME_TICK;
-    }
-    return 0;
+    game_tick();
 }
 
 static void on_flap(void)
@@ -160,12 +155,11 @@ static void on_flap(void)
 
 void flappy_stop(void)
 {
-    tmos_stop_task(flappy_taskid, EVT_GAME_TICK);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_FLAPPY_TICK);
 }
 
 void flappy_init(void)
 {
-    flappy_taskid = TMOS_ProcessEventRegister(flappy_task);
 }
 
 void flappy_start(uint16_t *fb)
@@ -208,5 +202,5 @@ void flappy_start(uint16_t *fb)
     btn_onLongPress(KEY2, NULL);
 #endif
 
-    tmos_start_task(flappy_taskid, EVT_GAME_TICK, MS_TO_TMOS(tick_ms));
+    tmos_start_task(game_shared_taskid(), GAMES_EVT_FLAPPY_TICK, MS_TO_TMOS(tick_ms));
 }

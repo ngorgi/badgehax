@@ -7,6 +7,8 @@
 #include "button.h"
 #include "CH58x_common.h"
 #include "game.h"
+#include "flappy.h"
+#include "pong.h"
 #include "data.h"
 #if HW_KEY_COUNT == 4
 #include "auxbtn.h"
@@ -17,7 +19,6 @@
 #define SPEED_MIN_MS        100
 #define SPEED_STEP_MS       20
 #define MS_TO_TMOS(ms)      ((uint32_t)(ms) * 1000 / 625)
-#define GAME_TICK           (1 << 0)
 
 typedef enum { 
     DIR_UP=0, DIR_RIGHT, DIR_DOWN, DIR_LEFT 
@@ -188,18 +189,32 @@ static int move_snake(void)
 
 static uint16_t game_task(tmosTaskID id, uint16_t events)
 {
-    if (events & GAME_TICK) {
+    (void)id;
+    if (events & GAMES_EVT_SNAKE_TICK) {
         if (!move_snake()) {
             show_score();
             game_exit();
-        } 
-        else {
+        } else {
             draw_pixel(food.x, food.y, 1);
-            tmos_start_task(game_taskid, GAME_TICK, MS_TO_TMOS(speed_ms));
+            tmos_start_task(game_taskid, GAMES_EVT_SNAKE_TICK, MS_TO_TMOS(speed_ms));
         }
-        return events ^ GAME_TICK;
+        return events ^ GAMES_EVT_SNAKE_TICK;
+    }
+    if (events & GAMES_EVT_FLAPPY_TICK) {
+        flappy_on_tick();
+        return events ^ GAMES_EVT_FLAPPY_TICK;
+    }
+    uint16_t pong_evts = events & (GAMES_EVT_PONG_BALL | GAMES_EVT_PONG_UP | GAMES_EVT_PONG_DOWN);
+    if (pong_evts) {
+        pong_on_event(pong_evts);
+        return events ^ pong_evts;
     }
     return 0;
+}
+
+tmosTaskID game_shared_taskid(void)
+{
+    return game_taskid;
 }
 
 static void init_game(void) {
@@ -217,13 +232,13 @@ static void init_game(void) {
 
 static void game_exit(void)
 {
-    tmos_stop_task(game_taskid, GAME_TICK);
+    tmos_stop_task(game_taskid, GAMES_EVT_SNAKE_TICK);
     return_to_menu();
 }
 
 void game_stop(void)
 {
-    tmos_stop_task(game_taskid, GAME_TICK);
+    tmos_stop_task(game_taskid, GAMES_EVT_SNAKE_TICK);
 }
 
 void game_init(void)
@@ -247,5 +262,5 @@ void game_start(uint16_t *fb)
     btn_onOnePress(KEY2, on_turn_right);
 #endif
 
-    tmos_start_task(game_taskid, GAME_TICK, MS_TO_TMOS(speed_ms));
+    tmos_start_task(game_taskid, GAMES_EVT_SNAKE_TICK, MS_TO_TMOS(speed_ms));
 }

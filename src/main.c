@@ -421,6 +421,7 @@ void ble_setup()
 {
 	ble_hardwareInit();
 	tmos_clockInit();
+	RF_RoleInit();
 
 	peripheral_init();
 	ble_link_radio_init(ble_link_on_rx);

@@ -385,6 +385,7 @@ void tmos_memset(void *to, uint8_t value, uint32_t len) { memset(to, value, len)
 
 void ble_hardwareInit(void) {}
 void tmos_clockInit(void) {}
+bStatus_t RF_RoleInit(void) { return 0; }
 void peripheral_init(void) {}
 void ble_enable_advertise(void) { seen.advertising = true; }
 void ble_disable_advertise(void) { seen.advertising = false; }
@@ -409,6 +410,25 @@ void ble_link_radio_update(const uint8_t *payload, uint8_t len)
 	seen.ble_link_adv_len = len;
 }
 void ble_link_radio_stop(void) { seen.ble_link_active = false; }
+void ble_rf_link_start(const uint8_t *payload, uint8_t len)
+{
+	seen.ble_link_active = false;
+	seen.ble_rf_active = true;
+	if (len > sizeof(seen.ble_link_adv))
+		len = sizeof(seen.ble_link_adv);
+	memcpy(seen.ble_link_adv, payload, len);
+	seen.ble_link_adv_len = len;
+}
+void ble_rf_link_update(const uint8_t *payload, uint8_t len)
+{
+	if (!seen.ble_rf_active)
+		return;
+	if (len > sizeof(seen.ble_link_adv))
+		len = sizeof(seen.ble_link_adv);
+	memcpy(seen.ble_link_adv, payload, len);
+	seen.ble_link_adv_len = len;
+}
+void ble_rf_link_stop(void) { seen.ble_rf_active = false; }
 void ble_link_radio_stats(uint32_t *all_rx, uint32_t *bl_rx, uint8_t *disc_rc, uint8_t *adv_rc)
 {
 	if (all_rx) *all_rx = 0;

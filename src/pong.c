@@ -1,4 +1,5 @@
 #include "pong.h"
+#include "game.h"
 #include "leddrv.h"
 #include "CH58xBLE_LIB.h"
 #if HW_KEY_COUNT == 4
@@ -19,9 +20,6 @@ static void move_paddle_down(void);
 #define BALL_ACCEL_HITS     4       // speed up every N paddle hits
 #define BALL_ACCEL_STEP_MS  8       // ms shaved off per speed-up
 
-#define EVT_BALL_TICK       (1 << 0)
-#define EVT_PADDLE_UP       (1 << 1)
-#define EVT_PADDLE_DOWN     (1 << 2)
 #define PADDLE_REPEAT_MS    80
 
 #define MS_TO_TMOS(ms)  ((uint32_t)(ms) * 1000 / 625)
@@ -30,7 +28,6 @@ static void move_paddle_down(void);
 #define COL_CPU_PADDLE      0                
 #define COL_BALL_SPAWN      (LED_COLS / 2)
 
-static tmosTaskID  pong_taskid = INVALID_TASK_ID;
 static uint16_t   *pong_fb;
 
 static int ball_x, ball_y;
@@ -96,9 +93,9 @@ static void show_result(uint8_t player_won)
 // game over
 static void pong_exit(uint8_t player_won)
 {
-    tmos_stop_task(pong_taskid, EVT_BALL_TICK);
-    tmos_stop_task(pong_taskid, EVT_PADDLE_UP);
-    tmos_stop_task(pong_taskid, EVT_PADDLE_DOWN);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_BALL);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_UP);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_DOWN);
     show_result(player_won);
     return_to_menu();
 }
@@ -181,28 +178,24 @@ static void ball_tick(void)
 
     cpu_move();
     draw_pixel(ball_x, ball_y, 1);
-    tmos_start_task(pong_taskid, EVT_BALL_TICK, MS_TO_TMOS(ball_ms));
+    tmos_start_task(game_shared_taskid(), GAMES_EVT_PONG_BALL, MS_TO_TMOS(ball_ms));
 }
 
-static uint16_t pong_task(tmosTaskID id, uint16_t events)
+void pong_on_event(uint16_t events)
 {
-    if (events & EVT_BALL_TICK) {
+    if (events & GAMES_EVT_PONG_BALL) {
         ball_tick();
-        return events ^ EVT_BALL_TICK;
     }
-    if (events & EVT_PADDLE_UP) {
+    if (events & GAMES_EVT_PONG_UP) {
         move_paddle_up();
         if (isPressed(KEY1))
-            tmos_start_task(pong_taskid, EVT_PADDLE_UP, MS_TO_TMOS(PADDLE_REPEAT_MS));
-        return events ^ EVT_PADDLE_UP;
+            tmos_start_task(game_shared_taskid(), GAMES_EVT_PONG_UP, MS_TO_TMOS(PADDLE_REPEAT_MS));
     }
-    if (events & EVT_PADDLE_DOWN) {
+    if (events & GAMES_EVT_PONG_DOWN) {
         move_paddle_down();
         if (isPressed(KEY2))
-            tmos_start_task(pong_taskid, EVT_PADDLE_DOWN, MS_TO_TMOS(PADDLE_REPEAT_MS));
-        return events ^ EVT_PADDLE_DOWN;
+            tmos_start_task(game_shared_taskid(), GAMES_EVT_PONG_DOWN, MS_TO_TMOS(PADDLE_REPEAT_MS));
     }
-    return 0;
 }
 
 static void move_paddle_up(void)
@@ -231,38 +224,37 @@ static void move_paddle_down(void)
 
 static void on_key1_press(void)
 {
-    tmos_stop_task(pong_taskid, EVT_PADDLE_DOWN);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_DOWN);
     move_paddle_up();
 }
 
 static void on_key2_press(void)
 {
-    tmos_stop_task(pong_taskid, EVT_PADDLE_UP);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_UP);
     move_paddle_down();
 }
 
 static void on_key1_long(void)
 {
-    tmos_stop_task(pong_taskid, EVT_PADDLE_DOWN);
-    tmos_start_task(pong_taskid, EVT_PADDLE_UP, MS_TO_TMOS(PADDLE_REPEAT_MS));
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_DOWN);
+    tmos_start_task(game_shared_taskid(), GAMES_EVT_PONG_UP, MS_TO_TMOS(PADDLE_REPEAT_MS));
 }
 
 static void on_key2_long(void)
 {
-    tmos_stop_task(pong_taskid, EVT_PADDLE_UP);
-    tmos_start_task(pong_taskid, EVT_PADDLE_DOWN, MS_TO_TMOS(PADDLE_REPEAT_MS));
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_UP);
+    tmos_start_task(game_shared_taskid(), GAMES_EVT_PONG_DOWN, MS_TO_TMOS(PADDLE_REPEAT_MS));
 }
 
 void pong_stop(void)
 {
-    tmos_stop_task(pong_taskid, EVT_BALL_TICK);
-    tmos_stop_task(pong_taskid, EVT_PADDLE_UP);
-    tmos_stop_task(pong_taskid, EVT_PADDLE_DOWN);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_BALL);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_UP);
+    tmos_stop_task(game_shared_taskid(), GAMES_EVT_PONG_DOWN);
 }
 
 void pong_init(void)
 {
-    pong_taskid = TMOS_ProcessEventRegister(pong_task);
 }
 
 void pong_start(uint16_t *fb)
@@ -299,5 +291,5 @@ void pong_start(uint16_t *fb)
     auxbtn_onOnePress(KEY4, NULL);
 #endif
 
-    tmos_start_task(pong_taskid, EVT_BALL_TICK, MS_TO_TMOS(ball_ms));
+    tmos_start_task(game_shared_taskid(), GAMES_EVT_PONG_BALL, MS_TO_TMOS(ball_ms));
 }

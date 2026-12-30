@@ -1145,8 +1145,9 @@ static void ble_link_modes(void)
 	for (int i = 0; i < 3; i++)
 		press(&key2, TAP);
 	press(&key2, HOLD);
-	check(mode == GAME && ble_link_active() == BLELINK_ARC && fb_grayscale == 1 && seen.ble_link_active,
-			"ARC starts in 4-bit grayscale with BLE link radio active");
+	check(mode == GAME && ble_link_active() == BLELINK_ARC && fb_grayscale == 1 &&
+	      seen.ble_rf_active && !seen.ble_link_active,
+			"ARC starts in 4-bit grayscale with proprietary RF_PHY active");
 
 	// Weak RSSI (-88 dBm) vs strong RSSI (-40 dBm)
 	make_link_pkt(&pkt, BLELINK_ARC, 10);
@@ -1182,15 +1183,17 @@ static void ble_link_modes(void)
 
 	// Return to menu stops radio & exits grayscale
 	press(&key2, HOLD);
-	check(mode == MENU && !seen.ble_link_active && ble_link_active() == BLELINK_NONE && fb_grayscale == 0,
-			"leaving ARC stops BLE link radio and restores 1-bit mode");
+	check(mode == MENU && !seen.ble_rf_active && !seen.ble_link_active &&
+	      ble_link_active() == BLELINK_NONE && fb_grayscale == 0,
+			"leaving ARC stops RF_PHY radio and restores 1-bit mode");
 
 	// 2. Enter KOI POND from Games submenu (index 4; menu_cursor is already on GAMES)
 	press(&key2, HOLD);
 	for (int i = 0; i < 4; i++)
 		press(&key2, TAP);
 	press(&key2, HOLD);
-	check(mode == GAME && ble_link_active() == BLELINK_KOI && fb_grayscale == 1 && seen.ble_link_active,
+	check(mode == GAME && ble_link_active() == BLELINK_KOI && fb_grayscale == 1 &&
+	      seen.ble_link_active && !seen.ble_rf_active,
 			"KOI POND starts in 4-bit grayscale with BLE link radio active");
 	check(send(still(2)) != 0, "BLE GATT writes rejected during KOI POND");
 	check(ble_link_unit_count() == 1 && ble_link_my_slot() == 0,

@@ -35,6 +35,7 @@ extern struct seen {
 	int rtc_set;
 	bool advertising;
 	bool ble_link_active;
+	bool ble_rf_active;
 	uint8_t ble_link_adv[24];
 	uint8_t ble_link_adv_len;
 	int answer;          // to the last command, -1 for none

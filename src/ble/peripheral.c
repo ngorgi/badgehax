@@ -44,6 +44,7 @@ static uint8 advertData[] = {
 static peripheralConnItem_t conn_list;
 static uint8_t ble_adv_allowed = 0;
 static uint8_t link_scanning = 0;
+static uint8_t rf_active = 0;
 
 static void initConn(peripheralConnItem_t *conn)
 {
@@ -180,6 +181,8 @@ static uint16 peripheral_task(uint8 task_id, uint16 events)
 
 void ble_enable_advertise()
 {
+	if (rf_active)
+		ble_rf_link_stop();
 	ble_adv_allowed = 1;
 	enable_advertising(TRUE);
 }
@@ -325,6 +328,34 @@ static gapCentralRoleCB_t link_central_cbs = {
 	NULL,
 };
 
+#define RF_EVT_RX  (1 << 0)
+#define RF_EVT_TX  (1 << 1)
+
+static uint8_t rf_tx_buf[32];
+static uint8_t rf_tx_len = 0;
+
+static void rf_status_cb(uint8_t sta, uint8_t rsr, uint8_t *rxBuf)
+{
+	if (!rf_active)
+		return;
+
+	if (sta == RX_MODE_RX_DATA) {
+		link_rx_all_cnt++;
+		if ((rsr & 0x03) == 0 && rxBuf != NULL) {
+			int8_t rssi = (int8_t)rxBuf[0];
+			uint8_t plen = rxBuf[1];
+			if (plen >= 8 && rxBuf[2 + 6] == 'B' && rxBuf[2 + 7] == 'L') {
+				link_rx_bl_cnt++;
+				if (link_rx_cb)
+					link_rx_cb(rxBuf + 2, rssi, rxBuf + 8, (uint8_t)(plen - 6));
+			}
+		}
+		tmos_set_event(link_central_taskid, RF_EVT_RX);
+	} else if (sta == TX_MODE_TX_FINISH || sta == TX_MODE_TX_FAIL) {
+		tmos_set_event(link_central_taskid, RF_EVT_RX);
+	}
+}
+
 static uint16 link_central_task(uint8 task_id, uint16 events)
 {
 	(void)task_id;
@@ -333,6 +364,25 @@ static uint16 link_central_task(uint8 task_id, uint16 events)
 		if (pMsg)
 			tmos_msg_deallocate(pMsg);
 		return events ^ SYS_EVENT_MSG;
+	}
+	if (events & RF_EVT_RX) {
+		if (rf_active) {
+			RF_Shut();
+			link_last_disc_rc = RF_Rx(NULL, 0, 0xFF, 0xFF);
+			if (link_last_disc_rc != 0)
+				tmos_start_task(link_central_taskid, RF_EVT_RX, 8);
+		}
+		return events ^ RF_EVT_RX;
+	}
+	if (events & RF_EVT_TX) {
+		if (rf_active) {
+			RF_Shut();
+			link_last_adv_rc = RF_Tx(rf_tx_buf, rf_tx_len, 0xAA, 0xFF);
+			if (link_last_adv_rc != 0)
+				tmos_set_event(link_central_taskid, RF_EVT_RX);
+			tmos_start_task(link_central_taskid, RF_EVT_TX, 40 + (tmos_rand() & 0x1F));
+		}
+		return events ^ RF_EVT_TX;
 	}
 	return 0;
 }
@@ -370,6 +420,9 @@ void ble_link_radio_start(const uint8_t *payload, uint8_t len)
 {
 	uint8 en = TRUE;
 
+	if (rf_active)
+		ble_rf_link_stop();
+
 	link_rx_all_cnt = 0;
 	link_rx_bl_cnt = 0;
 	GAP_SetParamValue(TGAP_DISC_ADV_INT_MIN, 48); /* 30 ms */
@@ -398,6 +451,68 @@ void ble_link_radio_stop(void)
 	GAP_SetParamValue(TGAP_DISC_ADV_INT_MAX, MAX_ADV_INTERVAL);
 	GAPRole_SetParameter(GAPROLE_ADVERT_DATA, sizeof(advertData), advertData);
 	GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8), &e);
+}
+
+void ble_rf_link_start(const uint8_t *payload, uint8_t len)
+{
+	rfConfig_t rf_cfg;
+
+	if (len > (uint8_t)(sizeof(rf_tx_buf) - 6))
+		len = (uint8_t)(sizeof(rf_tx_buf) - 6);
+
+	link_scanning = 0;
+	GAPRole_CentralCancelDiscovery();
+	enable_advertising(FALSE);
+	if (conn_list.connHandle != GAP_CONNHANDLE_INIT)
+		GAPRole_TerminateLink(conn_list.connHandle);
+
+	link_rx_all_cnt = 0;
+	link_rx_bl_cnt = 0;
+
+	GetMACAddress(rf_tx_buf);
+	tmos_memcpy(rf_tx_buf + 6, payload, len);
+	rf_tx_len = (uint8_t)(6 + len);
+
+	tmos_memset(&rf_cfg, 0, sizeof(rf_cfg));
+	rf_cfg.LLEMode = LLE_MODE_BASIC | LLE_WHITENING_ON | LLE_MODE_PHY_2M;
+	rf_cfg.Channel = 17; /* 2440 MHz fixed channel */
+	rf_cfg.accessAddress = 0x52464152u; /* "RFAR" */
+	rf_cfg.CRCInit = 0x555555u;
+	rf_cfg.rfStatusCB = rf_status_cb;
+	rf_cfg.RxMaxlen = 64;
+	rf_cfg.TxMaxlen = 64;
+
+	RF_Shut();
+	link_last_adv_rc = RF_Config(&rf_cfg);
+	link_last_disc_rc = 0xFF;
+	rf_active = 1;
+
+	if (link_central_taskid != INVALID_TASK_ID) {
+		tmos_set_event(link_central_taskid, RF_EVT_RX);
+		tmos_start_task(link_central_taskid, RF_EVT_TX, 16 + (tmos_rand() & 0x1F));
+	}
+}
+
+void ble_rf_link_update(const uint8_t *payload, uint8_t len)
+{
+	if (!rf_active)
+		return;
+	if (len > (uint8_t)(sizeof(rf_tx_buf) - 6))
+		len = (uint8_t)(sizeof(rf_tx_buf) - 6);
+	tmos_memcpy(rf_tx_buf + 6, payload, len);
+	rf_tx_len = (uint8_t)(6 + len);
+}
+
+void ble_rf_link_stop(void)
+{
+	if (!rf_active)
+		return;
+	rf_active = 0;
+	if (link_central_taskid != INVALID_TASK_ID) {
+		tmos_stop_task(link_central_taskid, RF_EVT_RX);
+		tmos_stop_task(link_central_taskid, RF_EVT_TX);
+	}
+	RF_Shut();
 }
 
 void ble_link_radio_stats(uint32_t *all_rx, uint32_t *bl_rx, uint8_t *disc_rc, uint8_t *adv_rc)
