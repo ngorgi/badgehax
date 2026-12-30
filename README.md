@@ -11,6 +11,22 @@
 
 ---
 
+## Features
+
+- **[True 4-Bit (16-Level) Grayscale Engine](#1-persistent-4-bit-flash-animations-g16a):** gamma ~2.2 correction (`6-bit` linear BCM), **~99 Hz** 7-pass split-MSB anti-flicker scan in `__HIGH_CODE` SRAM, tear-free vsync double-buffering, **20 mA** anode / **5 mA** cathode ballast + load-compensated sag control (`led_write2dcol_gs()`), and up to **130 frames / ~58 FPS** stored persistently in Data-Flash (`G16A`).
+- **[Live USB RAM Streaming (`G16F`) & Webcam / Video GUI](#2-live-usb-ram-streaming-g16f):** stream arbitrary GIFs, live V4L2 webcams (`--webcam`), or any video file (`--video`) at up to **~58 FPS** with zero flash wear, interrupt-safe main-loop unpacking, interactive crop box, dithering (`Bayer`, `Floyd-Steinberg`, `Atkinson`), seek/speed controls, and one-click `Snapshot → Flash` ([tools/webcam_gui.py](tools/webcam_gui.py)).
+- **[66 Built-In 4-Bit Sample Animations](#4-sample-animation-library-66-built-in-4-bit-gifs):** seamless-looping `44×11` 4-bit GIFs ready to flash or stream in `tools/samples/`.
+- **[Standalone Multi-Badge Wireless Modes (`GAMES` menu)](#5-multi-badge-wireless-modes-games--arc--koi-pond--optical):** battery-powered badge-to-badge effects with **3-pixel bezel gap compensation** (`1.5 px` per edge):
+  - **`ARC`** *(2 Mbps `RF_PHY` on 2440 MHz)* — RSSI-driven plasma & lightning with calibrated, spike-resistant autoranging.
+  - **`KOI POND`** *(BLE, up to 6–8 badges)* — vertically stacked pond with swimming koi, synced ripples, 3-second `#id/N` order overlay, and button-driven distributed slot reordering.
+  - **`OPTICAL`** *(experimental, 2 Mbps `RF_PHY`)* — pure-optical reverse-bias bottom-edge scanner/display + USB `G16D` / [tools/decay_viz.py](tools/decay_viz.py) diagnostic *(rough proof-of-concept — isn't all that great; see caveats below)*.
+- **[4-Bit USB Charging Progress Screen](#6-usb-charging-progress-screen):** animated battery bar, shimmer wave, pulsing bolt, and live percentage readout — persists while connected and automatically exits back to normal playback when power is disconnected (~0.8 s debounce), or can be dismissed anytime with a button press / USB upload.
+- **[Hands-Free USB Flashing (`G16BOOT!`) & USB CDC-ACM Fixes](#flashing):** automatic software bootloader entry via [tools/flash.py](tools/flash.py) (no holding buttons after initial flash), static USB descriptor buffer (no heap `realloc()` exhaustion), and a prebuilt binary included.
+- **[`BT-PAIRING`-Only Bluetooth Security Lockdown](#7-bluetooth-security--legacy-modes-usb-menu-clock--games):** connectable BLE advertising and GATT writes (`wang` / `NG`) are disabled by default outside the `BT-PAIRING` menu entry.
+- **[Upstream Modes & 46-Test PC Simulator](#running-the-simulator-tests):** preserves legacy 1-bit uploads, clock/stopwatch, and classic games (`SNAKE`, `FLAPPY`, `PONG`), verified by badge-heap and guarded-heap simulator builds.
+
+---
+
 ## Supported Hardware
 
 > [!WARNING]
@@ -57,25 +73,6 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 ```
 
 [prebuilt/badgemagic-ch582.bin](prebuilt/badgemagic-ch582.bin) is built for `KEY_COUNT=2` (`B1144C_260404`). Once flashed, future updates with `tools/flash.py` (or `tools/flash.sh`) enter bootloader mode automatically via `G16BOOT!` — no buttons required.
-
----
-
-## What This Fork Adds
-
-- **True 4-bit (16-level) grayscale** animations with gamma ~2.2 correction (`{0, 1, 2, 3, 4, 6, 8, 11, 15, 19, 24, 30, 37, 45, 54, 63}` → 6-bit linear Binary Code Modulation).
-- **Anti-flicker 7-pass interleaved split-MSB BCM** running out of `__HIGH_CODE` SRAM:
-  - `TMR0_GS_BASE_TICKS = 7 µs` (`441 µs`/double-column → **~99 Hz** full-frame refresh).
-  - The MSB (`bit 5`) plane is split into two `112 µs` halves interleaved across passes (`{5, 0, 2, 4, 1, 5, 3}`), giving bright pixels an effective **~200–300 Hz** pulse rate to eliminate global strobing on high-coverage frames.
-  - Constant-period load-compensated timing with **20 mA** anode drive and **5 mA** cathode ballast (`led_write2dcol_gs()`) to reduce charlieplex brightness droop.
-- **Tear-free vsync double-buffering** (`fb` + `fb_bcm[5][44]` + `fb_next_planes[6][44]`), latching new frames only at the start of a scan cycle.
-- **Interrupt-safe live streaming**: `USB_IRQHandler` queues incoming `G16F` frames for main-loop unpacking (`GS_LIVE_UNPACK`), and `TMR0_IRQn` has higher preemption priority (`0x00`) than `USB_IRQn`/`TMR3_IRQn` (`0x80`), preventing column-brightness flash glitches during frame updates.
-- **USB CDC-ACM fixes** and static descriptor buffer (no heap `realloc()` exhaustion).
-- **Hands-free bootloader jump (`G16BOOT!`)**: flash new firmware over USB without holding `KEY2` after the initial install.
-- **Interactive webcam & video-to-badge GUI streamer** (`--webcam` / `--video` via [tools/webcam_gui.py](tools/webcam_gui.py)).
-- **Multi-badge wireless effects (`ARC` on 2 Mbps `RF_PHY`, `KOI POND` on BLE, and experimental `OPTICAL` on 2 Mbps `RF_PHY`)** in the on-badge `GAMES` menu — standalone on battery with automatic peer discovery, **3-pixel bezel gap compensation** (`1.5 px` per badge edge), **spike-resistant RSSI autoranging** for `ARC` on fixed 2440 MHz `RF_PHY`, **distributed button-driven slot reordering** (Lamport-versioned BLE beacon negotiation), a **3-second `#id/N` order overlay** whenever a badge joins or moves, and a rough proof-of-concept **optical reverse-bias scanner/display** (`OPTICAL`, plus the USB `G16D` / [tools/decay_viz.py](tools/decay_viz.py) diagnostic — see caveats below; it isn't all that great).
-- **4-bit grayscale USB charging progress screen** with animated battery bar, shimmer wave, pulsing bolt, and live percentage readout — persists while connected and automatically exits back to normal playback when power is disconnected (~0.8 s debounce), or can be dismissed anytime with a button press (or an incoming USB upload/stream).
-- **`BT-PAIRING`-only Bluetooth security lockdown**: connectable BLE advertising is off by default and all GATT writes (`wang` messages and `NG` commands) are rejected outside the `BT-PAIRING` menu entry.
-- **66 rebuilt 4-bit sample GIF animations** in `tools/samples/` (all `44×11`, `120–128` frames, fitting inside Data-Flash).
 
 ### Branches & Tags
 
@@ -209,7 +206,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/samples/generate_all.py
 Badges run standalone on battery, locking animation clocks strictly to the lowest-MAC leader and compensating for a **3-pixel physical bezel gap** (`1.5 px` per badge edge) between adjacent badges.
 
 - **`ARC` (side-by-side, RSSI-driven over 2 Mbps `RF_PHY`):** uses WCH's proprietary 2.4 GHz `RF_PHY` on a fixed **2440 MHz** channel (`~45–50 pkt/s`, ~1 dB RSSI stability — eliminating BLE 3-channel multipath bounce). Magnetic corona, tendrils, plasma pulses, and synchronized lightning bolts bridge across the horizontal bezel gap and intensify as badges approach. Automatic **RSSI min/max autoranging** starts at `-87..-71 dBm` (calibrated for far `-88..-85`, ~10 cm `-75`, edge-to-edge `-72..-71 dBm`), expands down immediately while slewing upward gently to ignore brief placement spikes, and relaxes inward (~0.95 dB/s) with a `12 dB` minimum span (`-73 dBm` max floor) and `1.5 dB` top headroom so touching edge-to-edge holds steady full thunder.
-- **`KOI POND` (stacked vertically, auto-expands up to 8 badges over BLE):** uses coexisting BLE Peripheral + Central advertising and passive scanning (`0xFFFF` `"BL"` manufacturer-data beacons). Articulated 4-bit koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` rows for 2 badges, `39` for 3, etc.) with tangent-following spines and vertical weaving across the 3-px bezel gap. Whenever a new device joins or positions change, every affected badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. Pressing **KEY1** or **KEY2** reorders the badge up or down in the stack, advertising the claimed `slot_hint`, `slot_ver`, and direction flag so all badges negotiate a conflict-free permutation automatically.
+- **`KOI POND` (stacked vertically, auto-expands up to 8 badges over BLE — tested reliably up to ~6):** uses coexisting BLE Peripheral + Central advertising and passive scanning (`0xFFFF` `"BL"` manufacturer-data beacons). Articulated 4-bit koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` rows for 2 badges, `39` for 3, etc.) with tangent-following spines and vertical weaving across the 3-px bezel gap. Whenever a new device joins or positions change, every affected badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. Pressing **KEY1** or **KEY2** reorders the badge up or down in the stack, advertising the claimed `slot_hint`, `slot_ver`, and direction flag so all badges negotiate a conflict-free permutation automatically. *(Tested up to 6 badges reliably; a 7th badge can cause instability.)*
 - **`OPTICAL` (experimental 2-badge optical scanner/display over 2 Mbps `RF_PHY`):** uses the bottom-row `PB19` charlieplexed LEDs as reverse-biased photodiodes illuminated by their flanking `20 mA` neighbor LEDs (purely optical — no capacitive touch or internal pull-down). One badge acts as the **SCANNER** (blanking its display while sweeping 22 bottom-row zones) and streams packed 4-bit zone deltas plus a weighted centroid over 2 Mbps `RF_PHY` to the **DISPLAY** badge, which renders a smoothed 4-bit wave and top-row pointer caret.
   > **Honest caveat — this isn't all that great:** sensing through the plastic case with ordinary red LEDs as photodiodes gives a **weak, noisy, slow (~2 Hz)** signal restricted to the **bottom edge only**, and it drifts whenever ambient lighting or badge positioning changes, requiring frequent recalibration. Treat it as a quirky hardware experiment rather than a reliable touch sensor. For raw tuning/visualization over USB, use `PYTHONDONTWRITEBYTECODE=1 python3 tools/decay_viz.py --delta`.
 
