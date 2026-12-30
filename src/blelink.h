@@ -14,12 +14,12 @@ typedef struct {
 	uint8_t  mode;       /* BLELINK_ARC or BLELINK_KOI */
 	uint8_t  seq;        /* incrementing tx counter */
 	uint32_t sim_tick;   /* shared animation frame counter (LE) */
-	uint8_t  flags;      /* bit 0: surge trigger, bit 1: ripple active */
+	uint8_t  flags;      /* bit 0: surge trigger, bit 1: ripple active, bit 2: KOI moved UP */
 	uint8_t  param0;     /* ARC: surge_seq | KOI: ripple_x (0..43) */
 	uint8_t  param1;     /* ARC: edge_hint | KOI: ripple_y (0..87) */
 	uint8_t  ripple_seq; /* KOI: ripple event sequence */
-	uint8_t  slot_hint;  /* KOI: sender's current slot */
-	uint8_t  reserved;
+	uint8_t  slot_hint;  /* KOI: claimed slot (0..7, or 0xFF = default/unclaimed) */
+	uint16_t slot_ver;   /* KOI: Lamport version for distributed slot negotiation */
 } __attribute__((packed)) ble_link_pkt_t;
 
 void ble_link_init(void);

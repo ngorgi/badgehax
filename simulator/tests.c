@@ -1231,10 +1231,16 @@ static void ble_link_modes(void)
 	check(!ble_link_id_overlay_active(),
 			"ID overlay clears after 3 seconds");
 
-	press(&key2, TAP);
-	check(ble_link_my_slot() == 0, "KEY2 tap switches 2-badge pond to slot 0");
+	// KEY1 moves UP (slot 1 -> 0) and advertises claimed slot/version/direction
+	press(&key1, TAP);
+	check(ble_link_my_slot() == 0, "KEY1 tap moves badge UP to slot 0");
 	check(ble_link_id_overlay_active(),
-			"KEY2 tap shows updated numerical ID overlay");
+			"KEY1 tap shows updated numerical ID overlay");
+	ble_link_pkt_t adv;
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check(adv.slot_hint == 0 && adv.slot_ver > 0 && (adv.flags & 4u),
+			"moving UP advertises slot_hint=0, version>0, and UP flag");
+
 	int slot0_energy = 0;
 	for (int i = 0; i < 60; i++) {
 		pkt.sim_tick++;
@@ -1246,20 +1252,56 @@ static void ble_link_modes(void)
 	}
 	check(slot0_energy > 0 && slot1_energy > 0,
 			"KOI POND renders 4-bit pixels across both slots of 25-row bezel tank");
-	press(&key2, TAP); // restore offset so self is back in slot 1 before expanding
+
+	// KEY2 moves DOWN (slot 0 -> 1) and advertises DOWN
+	press(&key2, TAP);
+	check(ble_link_my_slot() == 1, "KEY2 tap moves badge DOWN to slot 1");
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check(adv.slot_hint == 1 && !(adv.flags & 4u),
+			"moving DOWN advertises slot_hint=1 and clears UP flag");
 
 	ble_link_on_rx(mac_hi1, -60, (const uint8_t *)&pkt, sizeof(pkt));
 	check(ble_link_id_overlay_active(),
 			"second peer join triggers 3-second ID overlay");
 	ble_link_on_rx(mac_hi2, -62, (const uint8_t *)&pkt, sizeof(pkt));
 	check(ble_link_unit_count() == 4 && ble_link_my_slot() == 1,
-			"3 peers auto-expand pond to 4 units sorted by MAC");
+			"3 peers auto-expand pond to 4 units with self still in slot 1");
 	check(ble_link_id_overlay_active(),
 			"third peer join keeps 3-second ID overlay active");
 
-	// KEY2 tap cycles slot offset cleanly
-	press(&key2, TAP);
-	check(ble_link_my_slot() == 2, "KEY2 tap cycles physical stack slot");
+	// Clear overlay so peer-negotiated moves prove they trigger the 3-s ID overlay
+	for (int i = 0; i < 100; i++) {
+		pkt.sim_tick++;
+		ble_link_on_rx(mac_lo, -55, (const uint8_t *)&pkt, sizeof(pkt));
+		ble_link_on_rx(mac_hi1, -60, (const uint8_t *)&pkt, sizeof(pkt));
+		ble_link_on_rx(mac_hi2, -62, (const uint8_t *)&pkt, sizeof(pkt));
+		run(35);
+	}
+	check(!ble_link_id_overlay_active(), "ID overlay clears before negotiation test");
+
+	// Peer mac_hi1 claims slot 1 moving UP with higher version -> negotiates self DOWN (1 -> 2)
+	uint16_t ver_before = adv.slot_ver;
+	ble_link_pkt_t claim = pkt;
+	claim.slot_hint = 1;
+	claim.slot_ver = (uint16_t)(ver_before + 3);
+	claim.flags = 4u; /* moved UP */
+	ble_link_on_rx(mac_hi1, -60, (const uint8_t *)&claim, sizeof(claim));
+	check(ble_link_my_slot() == 2 && ble_link_id_overlay_active(),
+			"higher-version peer moving UP into slot 1 negotiates self DOWN to slot 2");
+	run(120); /* let periodic beacon refresh */
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check(adv.slot_hint == 2 && adv.slot_ver == ver_before,
+			"converged slot_hint updates to 2 without bumping slot_ver");
+
+	// Peer mac_lo claims slot 2 moving DOWN with even higher version while mac_hi1 holds slot 1:
+	// self is displaced UP past mac_hi1 (1) to the next free slot (0)
+	ble_link_pkt_t claim2 = pkt;
+	claim2.slot_hint = 2;
+	claim2.slot_ver = (uint16_t)(ver_before + 5);
+	claim2.flags = 0u; /* moved DOWN */
+	ble_link_on_rx(mac_lo, -55, (const uint8_t *)&claim2, sizeof(claim2));
+	check(ble_link_my_slot() == 0,
+			"higher-version peer moving DOWN into slot 2 negotiates self UP past slot 1 to slot 0");
 
 	// Peers expire after >2.5 s silence back to solo (does not re-trigger ID overlay)
 	run(3200);

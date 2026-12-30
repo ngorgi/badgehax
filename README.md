@@ -71,16 +71,17 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 - **Interrupt-safe live streaming**: `USB_IRQHandler` queues incoming `G16F` frames for main-loop unpacking (`GS_LIVE_UNPACK`), and `TMR0_IRQn` has higher preemption priority (`0x00`) than `USB_IRQn`/`TMR3_IRQn` (`0x80`), preventing column-brightness flash glitches during frame updates.
 - **USB CDC-ACM fixes** and static descriptor buffer (no heap `realloc()` exhaustion).
 - **Hands-free bootloader jump (`G16BOOT!`)**: flash new firmware over USB without holding `KEY2` after the initial install.
-- **Interactive webcam-to-badge GUI streamer** (`--webcam` / [tools/webcam_gui.py](tools/webcam_gui.py)).
-- **Multi-badge BLE effects (`ARC` & `KOI POND`)** in the on-badge `GAMES` menu — no computer required, with automatic peer discovery, MAC-based ordering, and **3-pixel bezel gap compensation** (`1.5 px` per badge edge).
-- **4-bit grayscale USB charging progress screen** with animated battery bar, shimmer wave, pulsing bolt, and live percentage readout when plugged into USB.
+- **Interactive webcam & video-to-badge GUI streamer** (`--webcam` / `--video` via [tools/webcam_gui.py](tools/webcam_gui.py)).
+- **Multi-badge BLE effects (`ARC` & `KOI POND`)** in the on-badge `GAMES` menu — standalone on battery with automatic peer discovery, **3-pixel bezel gap compensation** (`1.5 px` per badge edge), **RSSI min/max autoranging** for `ARC`, **distributed button-driven slot reordering** (Lamport-versioned BLE beacon negotiation), and a **3-second `#id/N` order overlay** whenever a badge joins or moves.
+- **4-bit grayscale USB charging progress screen** with animated battery bar, shimmer wave, pulsing bolt, and live percentage readout — persists until a button is pressed (or an incoming USB upload/stream takes over).
+- **`BT-PAIRING`-only Bluetooth security lockdown**: connectable BLE advertising is off by default and all GATT writes (`wang` messages and `NG` commands) are rejected outside the `BT-PAIRING` menu entry.
 - **66 rebuilt 4-bit sample GIF animations** in `tools/samples/` (all `44×11`, `120–128` frames, fitting inside Data-Flash).
 
 ### Branches & Tags
 
 | Ref | Description |
 |---|---|
-| `4bit-grayscale` | Active branch: 4-bit (16-level) grayscale, ~99 Hz split-MSB BCM, `G16BOOT!` flashing, 66 4-bit sample GIFs. |
+| `4bit-grayscale` | Active branch: 4-bit (16-level) grayscale, ~99 Hz split-MSB BCM, `G16BOOT!` flashing, `--webcam`/`--video` GUI, multi-badge `ARC`/`KOI POND` BLE modes, persistent 4-bit charging screen, `BT-PAIRING`-only BLE lockdown, 66 4-bit sample GIFs. |
 | `4bit-v1` (tag) | Working 4-bit checkpoint before the ~99 Hz split-MSB BCM and `G16BOOT!` changes. |
 | `b1144c` | Working 2-bit (4-level) grayscale branch (`GM4A`/`GM4F`), based on upstream `fabi160704/badgemagic-firmware`. |
 
@@ -203,18 +204,39 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/samples/generate_all.py
 
 ---
 
-### 5. Legacy Modes (BLE, 1-Bit USB, Menu, Clock & Games)
+### 5. Multi-Badge BLE Modes (`GAMES` → `ARC` / `KOI POND`)
+
+Badges run standalone on battery using coexisting BLE Peripheral + Central advertising and passive scanning (`0xFFFF` `"BL"` manufacturer-data beacons), locking animation clocks strictly to the lowest-MAC leader and compensating for a **3-pixel physical bezel gap** (`1.5 px` per badge edge) between adjacent badges.
+
+- **`ARC` (side-by-side, RSSI-driven):** magnetic corona, tendrils, plasma pulses, and synchronized lightning bolts bridge across the horizontal bezel gap and intensify as badges approach. Automatic **RSSI min/max autoranging** starts at `-88..-70 dBm` (calibrated for handheld/tabletop distance), snaps outward immediately on stronger or weaker signals, and relaxes gently inward (~0.95 dB/s) down to a 16 dB minimum span with 1 dB top headroom so touching edge-to-edge holds steady full thunder.
+- **`KOI POND` (stacked vertically, auto-expands up to 8 badges):** articulated 4-bit koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` rows for 2 badges, `39` for 3, etc.) with tangent-following spines and vertical weaving across the 3-px bezel gap. Whenever a new device joins or positions change, every affected badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. Pressing **KEY1** or **KEY2** reorders the badge up or down in the stack, advertising the claimed `slot_hint`, `slot_ver`, and direction flag so all badges negotiate a conflict-free permutation automatically.
+
+| Mode | KEY1 (tap) | KEY2 (tap) | KEY1 (hold) | KEY2 (hold) |
+|---|---|---|---|---|
+| `ARC` | Flip facing edge | Synced plasma surge | — | Back to menu |
+| `KOI POND` | Move **UP** in stack | Move **DOWN** in stack | Drop synced water ripple | Back to menu |
+
+*(Note: because the beacon payload is 15 bytes with `slot_ver`, flash all Koi badges with the same firmware build so they parse each other's beacons.)*
+
+---
+
+### 6. USB Charging Progress Screen
+
+Automatically appears when USB is connected or `CHARGE_STT` goes active (driven from `common_tasks` with zero extra TMOS tasks). Displays a 4-bit grayscale battery casing, 18-column sub-pixel progress bar with an animated charging shimmer wave (steady breathing glow when full), pulsing `3×6` lightning bolt while charging, and live percentage (`font3x5`).
+
+- **Persists until dismissed:** short-press **KEY1** or **KEY2** to return to normal playback; long-press **KEY2** to open the menu.
+- Any incoming USB upload or live stream (`G16A`, `G16F`, `wang`) dismisses the screen and takes over immediately.
+- Unplugging resets the dismissed flag so plugging back in later brings the screen up again.
+
+---
+
+### 7. Bluetooth Security & Legacy Modes (USB, Menu, Clock & Games)
 
 Everything from upstream remains available:
 
 - **BLE & 1-bit USB uploads:** compatible with the [Badge Magic app](https://github.com/fossasia/badgemagic-app), [led-name-badge-ls32](https://github.com/fossasia/led-name-badge-ls32), `tools/badge.py`, and raw `wang` messages over USB HID or CDC (`/dev/ttyACM0`). Sending a legacy `wang` message cleanly switches the display back from 4-bit grayscale to 1-bit mode.
-  - **Bluetooth security lockdown:** connectable BLE advertising and all GATT writes (`wang` messages and `NG` commands) are **disabled by default** and accepted **only** while inside the on-badge `BT-PAIRING` menu entry. Exiting `BT-PAIRING` or completing a transfer immediately disables advertising and drops any active connection (wired USB uploads remain available anytime).
+  - **Bluetooth security lockdown:** connectable BLE advertising and all GATT writes (`wang` messages and `NG` commands) are **disabled by default** and accepted **only** while inside the on-badge `BT-PAIRING` menu entry. `BT-PAIRING` stays open until a transfer completes or you exit manually; exiting or finishing a transfer immediately disables advertising and drops any active connection (wired USB uploads remain available anytime).
 - **On-badge menu:** hold **KEY2** (wait for menu; holding past ~2.2 s enters bootloader mode) to access `ANIMATION`, `BT-PAIRING`, `CLOCK MODE` (clock/stopwatch), `GAMES` (`SNAKE`, `FLAPPY`, `PONG`, `ARC`, `KOI POND`), `SECURITY` (BLE PIN), and `OFF`.
-- **Multi-badge BLE modes (`GAMES` → `ARC` / `KOI POND`):**
-  - Badges run standalone on battery using coexisting BLE Peripheral + Central advertising/scanning (`0xFFFF` `"BL"` beacons), locking clocks to the lowest-MAC leader and compensating for a **3-pixel bezel gap** between adjacent badges (`1.5 px` per edge).
-  - **`ARC` (side-by-side, RSSI-driven):** magnetic corona, tendrils, plasma pulses, and synchronized lightning bolts bridge across the horizontal bezel gap and brighten as badges get closer, with automatic RSSI min/max autoranging (`-88..-70 dBm` initial window, fast outward expansion, gentle inward relaxation). **KEY1** flips facing edge; **KEY2** triggers a synchronized plasma surge.
-  - **`KOI POND` (stacked vertically, auto-expands to N badges):** articulated 4-bit koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` for 2 badges, `39` for 3, etc.) with vertical weaving across the 3-px bezel gap. Whenever a new device joins (or **KEY2** cycles the slot), every badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. **KEY1** drops a synced water ripple; **KEY2** cycles the badge's vertical stack slot.
-- **USB charging progress screen:** automatically appears when USB is connected or `CHARGE_STT` is active, displaying a 4-bit grayscale battery casing, sub-column progress bar with animated charging shimmer, pulsing lightning bolt (steady glow when full), and live percentage (`font3x5`). The animation **persists until a button is pressed** (short-press **KEY1**/**KEY2** to return to normal playback; long-press **KEY2** for menu) or an incoming USB upload/stream (`G16A`/`G16F`/`wang`) takes over.
 - **Boot-time charging & version readout:** on boot with `ble_always_on = 0`, the badge shows the legacy battery indicator and abbreviated firmware version tag. Version is also exposed via BLE Device Information (`0x180A`/`0x2A26`) and the USB serial string descriptor.
 
 ---
@@ -228,7 +250,7 @@ All custom grayscale/control commands travel over the USB CDC-ACM bulk OUT endpo
 | Persistent animation | `G16A` | `16 + N × 244` bytes (max `31,744 B`, `N <= 130`) | Streams to Data-Flash (`0x0000..0x7BFF`), atomically commits magic at offset `0`, replies `G16A OK\n` or `G16A ERR\n`. |
 | Live RAM frame | `G16F` | `4 + 242 = 246` bytes | Sent in ≤64 B chunks; queued out of `USB_IRQHandler`, unpacked in main loop, latched at vsync. No flash writes. |
 | Bootloader jump | `G16BOOT!` | `8` bytes (exact packet, when no `G16A` upload is active) | Schedules `jump_to_bootloader()` in 30 ms, disconnects USB, erases Code-Flash block 0 from RAM, and resets into WCH USB ISP (`4348:55e0`). |
-| Live diagnostics | `G16STAT?` | `8` bytes (exact packet, when no `G16A` upload is active) | Replies with BLE link & power telemetry: `BL m=... n=... s=... rssi=... mac=... disc=... adv=... all=... bl=... chg=... usb=... bat=...\n`. |
+| Live diagnostics | `G16STAT?` | `8` bytes (exact packet, when no `G16A` upload is active) | Replies with BLE link, power, mode, and `ARC` autoranging telemetry: `BL m=... n=... s=... rssi=... mac=... disc=... adv=... all=... bl=... chg=... usb=... bat=... mode=... cact=... rng=... p=...\n`. |
 
 ### `G16A` Binary Layout
 

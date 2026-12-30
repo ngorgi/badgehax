@@ -21,6 +21,7 @@
 
 #define MAX_RIPPLES      (3)
 #define SLOT_ID_FRAMES   (91)   /* ~3.0 s numerical ID overlay on join / slot change */
+#define FLAG_SLOT_UP     (1u << 2) /* KOI beacon: 1 = moved UP, 0 = moved DOWN */
 
 #define BEZEL_GAP_PX     (3)                       /* 1.5 px bezel per badge edge */
 #define SLOT_STRIDE_Y    (LED_ROWS + BEZEL_GAP_PX) /* 14 rows per stacked badge */
@@ -95,7 +96,9 @@ typedef struct {
 	uint8_t  active;
 	uint8_t  last_surge_seq;
 	uint8_t  last_ripple_seq;
-	uint8_t  pad;
+	uint8_t  want_slot;    /* KOI: peer's claimed slot (0..7, or 0xFF) */
+	uint8_t  moved_up;     /* KOI: peer's last move direction (1=UP, 0=DOWN) */
+	uint16_t slot_ver;     /* KOI: Lamport version for slot negotiation */
 	int16_t  rssi_q4;      /* EMA-smoothed RSSI * 16 */
 	uint32_t last_seen_ms;
 } ble_peer_t;
@@ -118,7 +121,10 @@ static ble_peer_t peers[BLELINK_MAX_PEERS];
 static uint8_t  leader_mac[6];
 static uint8_t  total_units = 1;
 static uint8_t  base_slot = 0;
-static uint8_t  slot_offset = 0;
+static uint8_t  my_slot = 0;
+static uint8_t  my_want_slot = 0xFF;
+static uint8_t  my_moved_up = 0;
+static uint16_t my_slot_ver = 0;
 static uint8_t  last_total_units = 1;
 static uint8_t  slot_hud_timer = 0;
 
@@ -222,7 +228,126 @@ static uint8_t current_slot(void)
 {
 	if (total_units == 0)
 		return 0;
-	return (uint8_t)((base_slot + slot_offset) % total_units);
+	uint8_t s = (active_mode == BLELINK_KOI) ? my_slot : base_slot;
+	return s < total_units ? s : (uint8_t)(total_units - 1);
+}
+
+typedef struct {
+	uint8_t  mac[6];
+	uint8_t  want_slot;
+	uint8_t  moved_up;
+	uint8_t  is_self;
+	uint16_t slot_ver;
+} koi_slot_node_t;
+
+static void resolve_koi_slots(void)
+{
+	if (total_units <= 1) {
+		my_slot = 0;
+		my_want_slot = 0xFF;
+		my_moved_up = 0;
+		my_slot_ver = 0;
+		return;
+	}
+
+	koi_slot_node_t nodes[BLELINK_MAX_PEERS + 1];
+	uint8_t n = 0;
+
+	memcpy(nodes[n].mac, my_mac, 6);
+	nodes[n].want_slot = my_want_slot;
+	nodes[n].moved_up = my_moved_up;
+	nodes[n].is_self = 1;
+	nodes[n].slot_ver = my_slot_ver;
+	n++;
+
+	for (int i = 0; i < BLELINK_MAX_PEERS && n < BLELINK_MAX_PEERS + 1; i++) {
+		if (!peers[i].active)
+			continue;
+		memcpy(nodes[n].mac, peers[i].addr, 6);
+		nodes[n].want_slot = peers[i].want_slot;
+		nodes[n].moved_up = peers[i].moved_up;
+		nodes[n].is_self = 0;
+		nodes[n].slot_ver = peers[i].slot_ver;
+		n++;
+	}
+
+	/* Insertion sort by priority: higher slot_ver first, then lower MAC */
+	for (int i = 1; i < (int)n; i++) {
+		koi_slot_node_t key = nodes[i];
+		int j = i - 1;
+		while (j >= 0) {
+			int higher = 0;
+			if (key.slot_ver > nodes[j].slot_ver)
+				higher = 1;
+			else if (key.slot_ver == nodes[j].slot_ver && mac_cmp(key.mac, nodes[j].mac) < 0)
+				higher = 1;
+			if (!higher)
+				break;
+			nodes[j + 1] = nodes[j];
+			j--;
+		}
+		nodes[j + 1] = key;
+	}
+
+	uint8_t taken[BLELINK_MAX_PEERS + 1];
+	uint8_t taken_dir[BLELINK_MAX_PEERS + 1];
+	uint8_t assigned[BLELINK_MAX_PEERS + 1];
+	memset(taken, 0, sizeof(taken));
+	memset(taken_dir, 0, sizeof(taken_dir));
+	memset(assigned, 0xFF, sizeof(assigned));
+
+	/* Pass 1: honor nodes with claimed slot versions in priority order */
+	for (int i = 0; i < (int)n; i++) {
+		if (nodes[i].slot_ver == 0)
+			continue;
+		uint8_t s = nodes[i].want_slot < n ? nodes[i].want_slot : (uint8_t)(n - 1);
+		if (!taken[s]) {
+			taken[s] = 1;
+			taken_dir[s] = nodes[i].moved_up;
+			assigned[i] = s;
+		} else {
+			/* Displace along winner's move direction (UP pushes DOWN/+1, DOWN pushes UP/-1) */
+			int step = taken_dir[s] ? 1 : -1;
+			for (int off = 1; off < (int)n; off++) {
+				uint8_t cand = (uint8_t)(((int)s + step * off + (int)n * 2) % (int)n);
+				if (!taken[cand]) {
+					taken[cand] = 1;
+					taken_dir[cand] = taken_dir[s];
+					assigned[i] = cand;
+					break;
+				}
+			}
+		}
+	}
+
+	/* Pass 2: assign unclaimed nodes (slot_ver == 0) lowest free slots in MAC order */
+	for (int i = 0; i < (int)n; i++) {
+		if (assigned[i] != 0xFF)
+			continue;
+		for (uint8_t s = 0; s < n; s++) {
+			if (!taken[s]) {
+				taken[s] = 1;
+				assigned[i] = s;
+				break;
+			}
+		}
+	}
+
+	uint8_t new_slot = my_slot;
+	for (int i = 0; i < (int)n; i++) {
+		if (nodes[i].is_self) {
+			new_slot = assigned[i];
+			break;
+		}
+	}
+
+	if (new_slot != my_slot) {
+		my_slot = new_slot;
+		slot_hud_timer = SLOT_ID_FRAMES;
+	}
+	/* Quietly align advertised slot_hint to converged slot without bumping slot_ver */
+	if (my_slot_ver > 0 && my_want_slot != my_slot)
+		my_want_slot = my_slot;
 }
 
 static void spawn_ripple(uint8_t x, uint8_t y)
@@ -274,8 +399,8 @@ static void recompute_topology(uint8_t do_relax)
 
 	total_units = count;
 	base_slot = rank;
-	if (slot_offset >= total_units)
-		slot_offset = 0;
+	if (active_mode == BLELINK_KOI)
+		resolve_koi_slots();
 
 	if (total_units != last_total_units) {
 		last_total_units = total_units;
@@ -328,13 +453,15 @@ static void build_beacon(ble_link_pkt_t *pkt)
 	pkt->mode = active_mode;
 	pkt->seq = ++tx_seq;
 	pkt->sim_tick = sim_tick;
-	pkt->slot_hint = current_slot();
 	if (active_mode == BLELINK_ARC) {
+		pkt->slot_hint = current_slot();
 		pkt->flags = surge_timer > 0 ? 1u : 0u;
 		pkt->param0 = surge_seq;
 		pkt->param1 = arc_flip;
 	} else if (active_mode == BLELINK_KOI) {
-		pkt->flags = ripple_seq ? 2u : 0u;
+		pkt->slot_hint = my_want_slot;
+		pkt->slot_ver = my_slot_ver;
+		pkt->flags = (uint8_t)((ripple_seq ? 2u : 0u) | (my_moved_up ? FLAG_SLOT_UP : 0u));
 		pkt->param0 = last_rx_ripple_x;
 		pkt->param1 = last_rx_ripple_y;
 		pkt->ripple_seq = ripple_seq;
@@ -737,22 +864,55 @@ static void render_and_submit(void)
 	gs_commit_packed_frame(px);
 }
 
+static void koi_move_slot(uint8_t move_up)
+{
+	if (total_units <= 1)
+		return;
+
+	uint16_t max_ver = my_slot_ver;
+	for (int i = 0; i < BLELINK_MAX_PEERS; i++) {
+		if (peers[i].active && peers[i].slot_ver > max_ver)
+			max_ver = peers[i].slot_ver;
+	}
+	my_slot_ver = (uint16_t)(max_ver + 1u);
+	if (my_slot_ver == 0)
+		my_slot_ver = 1;
+	my_moved_up = move_up ? 1u : 0u;
+	my_want_slot = move_up
+		? (uint8_t)((my_slot + total_units - 1) % total_units)
+		: (uint8_t)((my_slot + 1) % total_units);
+
+	recompute_topology(0);
+	slot_hud_timer = SLOT_ID_FRAMES;
+
+	ble_link_pkt_t pkt;
+	build_beacon(&pkt);
+	ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+}
+
+static void on_key1_long(void)
+{
+	if (active_mode != BLELINK_KOI)
+		return;
+	uint8_t rx = LED_COLS / 2;
+	uint8_t ry = (uint8_t)(current_slot() * SLOT_STRIDE_Y + LED_ROWS / 2);
+	ripple_seq++;
+	if (ripple_seq == 0)
+		ripple_seq = 1;
+	last_rx_ripple_x = rx;
+	last_rx_ripple_y = ry;
+	spawn_ripple(rx, ry);
+	ble_link_pkt_t pkt;
+	build_beacon(&pkt);
+	ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+}
+
 static void on_key1(void)
 {
 	if (active_mode == BLELINK_ARC) {
 		arc_flip ^= 1;
 	} else if (active_mode == BLELINK_KOI) {
-		uint8_t rx = LED_COLS / 2;
-		uint8_t ry = (uint8_t)(current_slot() * SLOT_STRIDE_Y + LED_ROWS / 2);
-		ripple_seq++;
-		if (ripple_seq == 0)
-			ripple_seq = 1;
-		last_rx_ripple_x = rx;
-		last_rx_ripple_y = ry;
-		spawn_ripple(rx, ry);
-		ble_link_pkt_t pkt;
-		build_beacon(&pkt);
-		ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+		koi_move_slot(1);
 	}
 }
 
@@ -765,10 +925,7 @@ static void on_key2(void)
 		build_beacon(&pkt);
 		ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
 	} else if (active_mode == BLELINK_KOI) {
-		if (total_units > 1) {
-			slot_offset = (uint8_t)((slot_offset + 1) % total_units);
-			slot_hud_timer = SLOT_ID_FRAMES;
-		}
+		koi_move_slot(0);
 	}
 }
 
@@ -830,7 +987,10 @@ void ble_link_start(uint8_t mode)
 	total_units = 1;
 	last_total_units = 1;
 	base_slot = 0;
-	slot_offset = 0;
+	my_slot = 0;
+	my_want_slot = 0xFF;
+	my_moved_up = 0;
+	my_slot_ver = 0;
 	slot_hud_timer = 0;
 	arc_flip = 0;
 	surge_timer = 0;
@@ -847,6 +1007,7 @@ void ble_link_start(uint8_t mode)
 
 	btn_onOnePress(KEY1, on_key1);
 	btn_onOnePress(KEY2, on_key2);
+	btn_onLongPress(KEY1, mode == BLELINK_KOI ? on_key1_long : NULL);
 
 	ble_link_pkt_t pkt;
 	build_beacon(&pkt);
@@ -872,7 +1033,11 @@ void ble_link_stop(void)
 	memset(peers, 0, sizeof(peers));
 	total_units = 1;
 	base_slot = 0;
-	slot_offset = 0;
+	my_slot = 0;
+	my_want_slot = 0xFF;
+	my_moved_up = 0;
+	my_slot_ver = 0;
+	btn_onLongPress(KEY1, NULL);
 	fb_grayscale = 0;
 }
 
@@ -931,6 +1096,11 @@ void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
 	} else {
 		/* EMA smoothing: 1/2 old + 1/2 new (fast proximity response) */
 		p->rssi_q4 = (int16_t)(((int32_t)p->rssi_q4 + (int32_t)rssi * 16) / 2);
+	}
+	if (active_mode == BLELINK_KOI) {
+		p->want_slot = pkt.slot_hint;
+		p->moved_up = (pkt.flags & FLAG_SLOT_UP) ? 1u : 0u;
+		p->slot_ver = pkt.slot_ver;
 	}
 	p->last_seen_ms = sim_ms;
 
