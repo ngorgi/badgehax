@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Convert a grayscale/color GIF to the Badge Magic 4-level grayscale format
-("GM4A") and upload it over USB CDC serial (/dev/ttyACM*).
+"""Convert a grayscale/color GIF to the Badge Magic 4-bit (16-level) grayscale format
+("G16A") and upload it over USB CDC serial (/dev/ttyACM*), stream live RAM-only
+"G16F" frames, or launch the interactive webcam streamer GUI.
 
 Usage:
     tools/send_gif.py animation.gif
     tools/send_gif.py animation.gif --preview
-    tools/send_gif.py animation.gif --dither bayer --gamma 1.2 --port /dev/ttyACM0
+    tools/send_gif.py animation.gif --stream --fps 58
+    tools/send_gif.py --webcam
 """
 
 import argparse
@@ -19,22 +21,25 @@ from PIL import Image, ImageSequence
 
 COLS = 44
 ROWS = 11
-MAGIC = b"GM4A"
-LIVE_MAGIC = b"GM4F"
+LEVELS = 16
+MAX_LEVEL = LEVELS - 1               # 15
+MAGIC = b"G16A"
+LIVE_MAGIC = b"G16F"
 VERSION = 1
 HDR_FMT = "<4sBBHHHI"
 HDR_SIZE = struct.calcsize(HDR_FMT)  # 16
-FRAME_BYTES = COLS * ROWS * 2 // 8   # 121
-FRAME_RECORD = 2 + FRAME_BYTES       # 123
-MIN_DELAY_MS = 17                    # ~58 FPS hardware scan rate
+FRAME_BYTES = COLS * ROWS * 4 // 8   # 242 (4bpp packed, 22 bytes/row)
+FRAME_RECORD = 2 + FRAME_BYTES       # 244
+LIVE_PACKET_SIZE = 4 + FRAME_BYTES   # 246
+MIN_DELAY_MS = 17                    # ~58.8 FPS
 MAX_DELAY_MS = 10000
 FLASH_MAX_BYTES = 0x7C00             # 31744, strictly below offlog @ 0x7C00
-MAX_FRAMES = (FLASH_MAX_BYTES - HDR_SIZE) // FRAME_RECORD  # 257
+MAX_FRAMES = (FLASH_MAX_BYTES - HDR_SIZE) // FRAME_RECORD  # 130
 
 USB_VID = 0x0416
 USB_PID = 0x5020
 
-SHADES = (" ", "░", "▒", "█")
+SHADES = " .,:;-=+*oO#%░▒█"
 
 BAYER_4X4 = (
     ( 0,  8,  2, 10),
@@ -72,8 +77,8 @@ def fit_image(img: Image.Image, mode: str) -> Image.Image:
     return canvas
 
 
-def quantize_4level(img: Image.Image, gamma: float, dither: str, invert: bool) -> list[int]:
-    """Quantize a 44x11 'L' image to row-major levels in {0, 1, 2, 3}."""
+def quantize_16level(img: Image.Image, gamma: float, dither: str, invert: bool) -> list[int]:
+    """Quantize a 44x11 'L' image to row-major 4-bit levels in 0..15."""
     raw = list(img.get_flattened_data() if hasattr(img, "get_flattened_data") else img.getdata())
     inv_gamma = 1.0 / gamma if gamma > 0 else 1.0
 
@@ -83,10 +88,10 @@ def quantize_4level(img: Image.Image, gamma: float, dither: str, invert: bool) -
         if invert:
             v = 1.0 - v
         v = max(0.0, min(1.0, v)) ** inv_gamma
-        vals.append(v * 3.0)
+        vals.append(v * float(MAX_LEVEL))
 
     if dither == "none":
-        return [max(0, min(3, round(v))) for v in vals]
+        return [max(0, min(MAX_LEVEL, round(v))) for v in vals]
 
     if dither == "bayer":
         out = []
@@ -94,7 +99,7 @@ def quantize_4level(img: Image.Image, gamma: float, dither: str, invert: bool) -
             for x in range(COLS):
                 t = (BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5
                 q = round(vals[y * COLS + x] + t)
-                out.append(max(0, min(3, q)))
+                out.append(max(0, min(MAX_LEVEL, q)))
         return out
 
     # Atkinson (6/8 error spread) or Floyd-Steinberg error diffusion
@@ -104,7 +109,7 @@ def quantize_4level(img: Image.Image, gamma: float, dither: str, invert: bool) -
         for x in range(COLS):
             idx = y * COLS + x
             old = buf[idx]
-            new = max(0, min(3, round(old)))
+            new = max(0, min(MAX_LEVEL, round(old)))
             out[idx] = new
             if dither == "atkinson":
                 err = (old - new) * 0.125
@@ -133,25 +138,30 @@ def quantize_4level(img: Image.Image, gamma: float, dither: str, invert: bool) -
     return out
 
 
+# Keep backwards-compatible alias
+quantize_4level = quantize_16level
+
+
 def pack_pixels(levels: list[int]) -> bytes:
-    """Pack 44x11 2-bit levels into 121-byte row-major 2bpp (LSB-first)."""
+    """Pack 44x11 4-bit levels into 242-byte row-major 4bpp (LSB-first nibbles)."""
     pixels = bytearray(FRAME_BYTES)
+    row_bytes = COLS // 2  # 22
     for y in range(ROWS):
-        row_off = y * (COLS * 2 // 8)
+        row_off = y * row_bytes
         for x in range(COLS):
-            v = levels[y * COLS + x] & 0x03
-            pixels[row_off + (x >> 2)] |= v << ((x & 3) * 2)
+            v = levels[y * COLS + x] & 0x0F
+            pixels[row_off + (x >> 1)] |= v << ((x & 1) * 4)
     return bytes(pixels)
 
 
 def pack_frame(levels: list[int], delay_ms: int) -> bytes:
-    """Pack 44x11 2-bit levels into 2-byte LE delay + 121-byte row-major 2bpp."""
+    """Pack 44x11 4-bit levels into 2-byte LE delay + 242-byte row-major 4bpp."""
     delay = max(MIN_DELAY_MS, min(MAX_DELAY_MS, int(delay_ms)))
     return struct.pack("<H", delay) + pack_pixels(levels)
 
 
 def pack_live_frame(levels: list[int]) -> bytes:
-    """Pack 44x11 2-bit levels into a 125-byte RAM-only GM4F live packet."""
+    """Pack 44x11 4-bit levels into a 246-byte RAM-only G16F live packet."""
     return LIVE_MAGIC + pack_pixels(levels)
 
 
@@ -176,7 +186,7 @@ def load_gif_frames(path: Path, args: argparse.Namespace) -> tuple[list[tuple[li
         bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
         comp = Image.alpha_composite(bg, rgba).convert("L")
         fitted = fit_image(comp, args.fit)
-        levels = quantize_4level(fitted, args.gamma, args.dither, args.invert)
+        levels = quantize_16level(fitted, args.gamma, args.dither, args.invert)
         delay = override_delay if override_delay is not None else frame.info.get("duration", im.info.get("duration", 100))
         if not delay or delay <= 0:
             delay = 100
@@ -197,8 +207,8 @@ def load_gif_frames(path: Path, args: argparse.Namespace) -> tuple[list[tuple[li
     return frames, default_delay
 
 
-def build_gm4a(frames: list[tuple[list[int], int]], default_delay: int) -> bytes:
-    """Assemble the complete GM4A binary payload."""
+def build_g16a(frames: list[tuple[list[int], int]], default_delay: int) -> bytes:
+    """Assemble the complete 4-bit G16A binary payload."""
     body = b"".join(pack_frame(levels, delay) for levels, delay in frames)
     total = HDR_SIZE + len(body)
     if total > FLASH_MAX_BYTES:
@@ -207,15 +217,18 @@ def build_gm4a(frames: list[tuple[list[int], int]], default_delay: int) -> bytes
     return hdr + body
 
 
+build_gm4a = build_g16a
+
+
 def print_preview(frames: list[tuple[list[int], int]], max_show: int) -> None:
-    """Print terminal shaded preview of animation frames."""
+    """Print 16-level shaded terminal preview of animation frames."""
     count = min(len(frames), max_show)
     for idx in range(count):
         levels, delay = frames[idx]
         print(f"Frame {idx + 1}/{len(frames)} ({delay} ms):")
         print("+" + "-" * COLS + "+")
         for y in range(ROWS):
-            line = "".join(SHADES[levels[y * COLS + x]] for x in range(COLS))
+            line = "".join(SHADES[levels[y * COLS + x] & 0x0F] for x in range(COLS))
             print(f"|{line}|")
         print("+" + "-" * COLS + "+")
     if len(frames) > count:
@@ -234,7 +247,7 @@ def find_serial_port() -> str | None:
 
 
 def upload_serial(payload: bytes, port: str, wait_ack: bool) -> bool:
-    """Stream GM4A payload over USB CDC serial in 64-byte chunks."""
+    """Stream G16A payload over USB CDC serial in 64-byte chunks."""
     import serial
 
     print(f"Opening {port} and sending {len(payload)} bytes...")
@@ -271,21 +284,21 @@ def upload_serial(payload: bytes, port: str, wait_ack: bool) -> bool:
             if not text:
                 continue
             print(f"Badge: {text}")
-            if "GM4A OK" in text:
+            if "G16A OK" in text:
                 return True
-            if "GM4A ERR" in text:
+            if "G16A ERR" in text:
                 return False
 
-        print("Warning: timed out waiting for GM4A OK/ERR response.", file=sys.stderr)
+        print("Warning: timed out waiting for G16A OK/ERR response.", file=sys.stderr)
         return False
 
 
 def stream_serial(frames: list[tuple[list[int], int]], port: str, loops: int) -> None:
-    """Stream frames live to RAM via GM4F (zero flash wear, unlimited frames)."""
+    """Stream 4-bit frames live to RAM via G16F (zero flash wear, unlimited frames)."""
     import serial
 
     packets = [(pack_live_frame(levels), delay / 1000.0) for levels, delay in frames]
-    print(f"Streaming {len(packets)} frame(s) live to {port} (Ctrl+C to stop)...")
+    print(f"Streaming {len(packets)} 4-bit frame(s) live to {port} (Ctrl+C to stop)...")
     sent_frames = 0
     start_t = time.monotonic()
     next_t = start_t
@@ -302,8 +315,8 @@ def stream_serial(frames: list[tuple[list[int], int]], port: str, loops: int) ->
         try:
             while loops == 0 or loop_idx < loops:
                 for pkt, delay_s in packets:
-                    ser.write(pkt[:64])
-                    ser.write(pkt[64:])
+                    for off in range(0, len(pkt), 64):
+                        ser.write(pkt[off : off + 64])
                     ser.flush()
                     sent_frames += 1
                     next_t += delay_s
@@ -322,13 +335,13 @@ def stream_serial(frames: list[tuple[list[int], int]], port: str, loops: int) ->
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Convert a GIF to 4-level grayscale (GM4A) and send over USB serial."
+        description="Convert a GIF to 4-bit (16-level) grayscale (G16A) and send over USB serial."
     )
     p.add_argument("gif", type=Path, nargs="?", default=None, help="Input GIF or image file")
     p.add_argument(
         "--webcam",
         action="store_true",
-        help="Launch interactive GUI to crop and stream your webcam live to the badge (GM4F)",
+        help="Launch interactive GUI to crop and stream your webcam live to the badge (G16F)",
     )
     p.add_argument(
         "--camera",
@@ -339,7 +352,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--stream",
         action="store_true",
-        help="Stream frames live to RAM (GM4F, no flash wear, no 257-frame limit)",
+        help="Stream frames live to RAM (G16F, no flash wear, no 130-frame limit)",
     )
     p.add_argument(
         "--loops",
@@ -377,8 +390,8 @@ def parse_args() -> argparse.Namespace:
         default=6,
         help="Number of frames to show with --preview (default: 6)",
     )
-    p.add_argument("--save-bin", type=Path, default=None, help="Save packed GM4A binary to file")
-    p.add_argument("--no-wait-ack", action="store_true", help="Do not wait for GM4A OK/ERR reply")
+    p.add_argument("--save-bin", type=Path, default=None, help="Save packed G16A binary to file")
+    p.add_argument("--no-wait-ack", action="store_true", help="Do not wait for G16A OK/ERR reply")
     return p.parse_args()
 
 
@@ -413,13 +426,13 @@ def main() -> int:
 
     frames, default_delay = load_gif_frames(args.gif, args)
     if args.stream:
-        print(f"{args.gif}: {len(frames)} frame(s) ({len(frames) * (4 + FRAME_BYTES)} B live stream)")
+        print(f"{args.gif}: {len(frames)} frame(s) ({len(frames) * LIVE_PACKET_SIZE} B live 4-bit stream)")
     else:
-        payload = build_gm4a(frames, default_delay)
-        print(f"{args.gif}: {len(frames)} frame(s), {len(payload)} / {FLASH_MAX_BYTES} bytes")
+        payload = build_g16a(frames, default_delay)
+        print(f"{args.gif}: {len(frames)} frame(s), {len(payload)} / {FLASH_MAX_BYTES} bytes (4-bit G16A)")
         if args.save_bin is not None:
             args.save_bin.write_bytes(payload)
-            print(f"Saved GM4A binary to {args.save_bin}")
+            print(f"Saved G16A binary to {args.save_bin}")
 
     if args.preview:
         print_preview(frames, args.preview_frames)

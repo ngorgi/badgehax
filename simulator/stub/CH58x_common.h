@@ -23,10 +23,12 @@
 #define NOTHING do {} while (0)
 #define ENABLE 1
 enum { CLK_SOURCE_PLL_60MHz };
-enum { TMR0_IRQn, GPIO_A_IRQn, GPIO_B_IRQn, TMR3_IRQn };
+enum { TMR0_IRQn, GPIO_A_IRQn, GPIO_B_IRQn, TMR3_IRQn, USB_IRQn };
 extern uint32_t enabled_irqs;
 #define SetSysClock(source) NOTHING
 #define PFIC_EnableIRQ(irq) (enabled_irqs |= 1u << (irq))
+#define PFIC_DisableIRQ(irq) (enabled_irqs &= ~(1u << (irq)))
+#define PFIC_SetPriority(irq, prio) NOTHING
 #define PFIC_DisableAllIRQ() NOTHING
 #define SYS_DisableAllIrq(before) (*(before) = enabled_irqs, enabled_irqs = 0)
 #define SYS_RecoverIrq(before) (enabled_irqs = (before))

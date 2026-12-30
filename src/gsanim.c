@@ -8,7 +8,12 @@
 #include "gsanim.h"
 #include "leddrv.h"
 
-#define GS_ROW_BYTES (LED_COLS * 2 / 8) /* 11 bytes per row */
+#define GS_ROW_BYTES (LED_COLS / 2) /* 22 bytes per row, 4bpp LSB-first nibbles */
+
+/* Gamma ~2.2 LUT mapping 4-bit brightness (0..15) to 6-bit linear BCM (0..63) */
+const uint8_t gs4_gamma_lut[16] = {
+	0, 1, 2, 3, 4, 6, 8, 11, 15, 19, 24, 30, 37, 45, 54, 63
+};
 
 /* Single 4-byte-aligned staging buffer for streaming flash writes & live RX */
 static uint32_t gs_page_buf[EEPROM_PAGE_SIZE / 4];
@@ -20,6 +25,8 @@ static uint8_t  gs_rx_active;
 static uint8_t  gs_rx_hdr_valid;
 static uint8_t  gs_live_active;
 static uint16_t gs_live_fill;
+static uint8_t  gs_live_rx_px[GS_FRAME_BYTES];
+static volatile uint8_t gs_live_unpack_pending;
 
 /* Playback state */
 static uint8_t  gs_playing;
@@ -58,10 +65,18 @@ static int gs_flush_page(void)
 	if (gs_flash_off == 0)
 		memset(pb, 0xFF, 4);
 
+	uint32_t irqs;
+	int err = 0;
+
+	SYS_DisableAllIrq(&irqs);
+	leds_releaseall();
 	if (EEPROM_ERASE(gs_flash_off, EEPROM_PAGE_SIZE))
-		return -3;
-	if (EEPROM_WRITE(gs_flash_off, gs_page_buf, EEPROM_PAGE_SIZE))
-		return -4;
+		err = -3;
+	else if (EEPROM_WRITE(gs_flash_off, gs_page_buf, EEPROM_PAGE_SIZE))
+		err = -4;
+	SYS_RecoverIrq(irqs);
+	if (err)
+		return err;
 
 	gs_flash_off += EEPROM_PAGE_SIZE;
 	gs_page_fill = 0;
@@ -102,19 +117,66 @@ uint32_t gs_rx_bytes(void)
 	return gs_rx_pos;
 }
 
-void gs_unpack_pixels(const uint8_t *px, uint16_t *lo, uint16_t *hi)
+void gs_live_discard_pending(void)
 {
-	memset(lo, 0, LED_COLS * sizeof(*lo));
-	memset(hi, 0, LED_COLS * sizeof(*hi));
+	gs_live_unpack_pending = 0;
+}
+
+void gs_live_process_pending(void)
+{
+	uint8_t px[GS_FRAME_BYTES];
+
+	while (gs_live_unpack_pending) {
+		PFIC_DisableIRQ(USB_IRQn);
+		memcpy(px, gs_live_rx_px, GS_FRAME_BYTES);
+		gs_live_unpack_pending = 0;
+		PFIC_EnableIRQ(USB_IRQn);
+
+		gs_commit_packed_frame(px);
+	}
+}
+
+void gs_unpack_pixels_to_planes(const uint8_t *px,
+                                volatile uint16_t *p0,
+                                volatile uint16_t p_hi[GS_BCM_PLANES - 1][LED_COLS])
+{
+	for (int x = 0; x < LED_COLS; x++) {
+		p0[x] = 0;
+		p_hi[0][x] = 0;
+		p_hi[1][x] = 0;
+		p_hi[2][x] = 0;
+		p_hi[3][x] = 0;
+		p_hi[4][x] = 0;
+	}
 
 	for (int y = 0; y < LED_ROWS; y++) {
 		const uint8_t *row = px + y * GS_ROW_BYTES;
-		for (int x = 0; x < LED_COLS; x++) {
-			uint8_t v = (row[x >> 2] >> ((x & 3) * 2)) & 0x03;
-			if (v & 1)
-				lo[x] |= (uint16_t)(1u << y);
-			if (v & 2)
-				hi[x] |= (uint16_t)(1u << y);
+		uint16_t ymask = (uint16_t)(1u << y);
+		for (int x = 0; x < LED_COLS; x += 2) {
+			uint8_t byte = row[x >> 1];
+			if (!byte)
+				continue;
+			uint8_t lo = byte & 0x0F;
+			if (lo) {
+				uint8_t b = gs4_gamma_lut[lo];
+				if (b & 1u)  p0[x]      |= ymask;
+				if (b & 2u)  p_hi[0][x] |= ymask;
+				if (b & 4u)  p_hi[1][x] |= ymask;
+				if (b & 8u)  p_hi[2][x] |= ymask;
+				if (b & 16u) p_hi[3][x] |= ymask;
+				if (b & 32u) p_hi[4][x] |= ymask;
+			}
+			uint8_t hi = byte >> 4;
+			if (hi) {
+				uint8_t b = gs4_gamma_lut[hi];
+				int x1 = x + 1;
+				if (b & 1u)  p0[x1]      |= ymask;
+				if (b & 2u)  p_hi[0][x1] |= ymask;
+				if (b & 4u)  p_hi[1][x1] |= ymask;
+				if (b & 8u)  p_hi[2][x1] |= ymask;
+				if (b & 16u) p_hi[3][x1] |= ymask;
+				if (b & 32u) p_hi[4][x1] |= ymask;
+			}
 		}
 	}
 }
@@ -127,7 +189,7 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 	if (len == 0)
 		return (gs_rx_active || gs_live_active) ? 2 : 0;
 
-	/* Allow a new GM4A upload to cleanly take over from a stalled live stream */
+	/* Allow a new G16A upload to cleanly take over from a stalled live stream */
 	if (gs_live_active && len >= sizeof(gs_anim_hdr_t)) {
 		gs_anim_hdr_t maybe;
 		memcpy(&maybe, buf, sizeof(maybe));
@@ -135,7 +197,7 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 			gs_rx_reset();
 	}
 
-	/* Handle RAM-only live GM4F frames (split or coalesced across USB packets) */
+	/* Handle RAM-only live G16F frames (split or coalesced across USB packets) */
 	if (gs_live_active || (!gs_rx_active && len >= 4 && memcmp(buf, GS_LIVE_MAGIC, 4) == 0)) {
 		while (len > 0) {
 			if (!gs_live_active) {
@@ -161,10 +223,8 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 			len -= take;
 
 			if (gs_live_fill == GS_LIVE_PACKET_SIZE) {
-				uint16_t lo[LED_COLS];
-				uint16_t hi[LED_COLS];
-				gs_unpack_pixels(pb + 4, lo, hi);
-				gs_stage_frame(lo, hi);
+				memcpy(gs_live_rx_px, pb + 4, GS_FRAME_BYTES);
+				gs_live_unpack_pending = 1;
 				gs_live_fill = 0;
 				gs_live_active = 0;
 				got_live = 1;
@@ -209,7 +269,6 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 			}
 			gs_rx_total = hdr.total_bytes;
 			gs_rx_hdr_valid = 1;
-			/* Clamp if the first chunk carried trailing bytes past total_bytes */
 			if (gs_rx_pos > gs_rx_total) {
 				uint32_t extra = gs_rx_pos - gs_rx_total;
 				gs_page_fill -= (uint16_t)extra;
@@ -225,8 +284,13 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 			}
 			/* Atomically commit magic bytes at flash offset 0 */
 			uint32_t magic;
+			uint32_t irqs;
 			memcpy(&magic, GS_ANIM_MAGIC, 4);
-			if (EEPROM_WRITE(0, &magic, 4)) {
+			SYS_DisableAllIrq(&irqs);
+			leds_releaseall();
+			int werr = EEPROM_WRITE(0, &magic, 4);
+			SYS_RecoverIrq(irqs);
+			if (werr) {
 				gs_rx_abort();
 				return -5;
 			}
@@ -253,6 +317,7 @@ int gs_anim_load(void)
 	uint32_t irqs;
 
 	SYS_DisableAllIrq(&irqs);
+	leds_releaseall();
 	int r = EEPROM_READ(0, raw, sizeof(gs_anim_hdr_t));
 	SYS_RecoverIrq(irqs);
 
@@ -300,6 +365,7 @@ uint16_t gs_anim_step(void)
 	uint32_t irqs;
 
 	SYS_DisableAllIrq(&irqs);
+	leds_releaseall();
 	int r = EEPROM_READ(off, raw, GS_FRAME_RECORD);
 	SYS_RecoverIrq(irqs);
 
@@ -315,10 +381,7 @@ uint16_t gs_anim_step(void)
 	else if (delay > GS_MAX_DELAY_MS)
 		delay = GS_MAX_DELAY_MS;
 
-	uint16_t lo[LED_COLS];
-	uint16_t hi[LED_COLS];
-	gs_unpack_pixels(p + 2, lo, hi);
-	gs_stage_frame(lo, hi);
+	gs_commit_packed_frame(p + 2);
 
 	gs_frame_idx++;
 	if (gs_frame_idx >= gs_frame_count)

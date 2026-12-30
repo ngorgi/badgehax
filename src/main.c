@@ -82,11 +82,12 @@ static const char *menu_labels[] = {
 #define GS_NEXT_STEP        (1 << 9)
 #define GS_NOTIFY           (1 << 10)
 #define GS_LIVE_ENTER       (1 << 11)
+#define GS_LIVE_UNPACK      (1 << 12)
 
 #define TMR0_1BIT_TICKS     ((FREQ_SYS / 2000) / 2)
-#define TMR0_GS_P0_TICKS    (FREQ_SYS / 1000000 * 15)
-#define TMR0_GS_P1_TICKS    (FREQ_SYS / 1000000 * 85)
-#define TMR0_GS_P2_TICKS    (FREQ_SYS / 1000000 * 665)
+#define TMR0_GS_BASE_TICKS  (FREQ_SYS / 1000000 * 12) /* 12, 24, 48, 96, 192, 384 us (756 us total) */
+#define TMR0_GS_MIN_TICKS   (FREQ_SYS / 1000000 * 6)  /* 6 us minimum sub-slot */
+#define TMR0_GS_SAG_K       (4)                       /* R_cathode_ballast / R_anode */
 
 typedef enum {
     SW_STOPPED,
@@ -99,9 +100,8 @@ static uint32_t sw_centiseconds = 0;
 static tmosTaskID common_taskid = INVALID_TASK_ID ;
 
 volatile uint16_t fb[LED_COLS] = {0};
-volatile uint16_t fb_hi[LED_COLS] = {0};
-volatile uint16_t fb_next[LED_COLS] = {0};
-volatile uint16_t fb_hi_next[LED_COLS] = {0};
+volatile uint16_t fb_bcm[GS_BCM_PLANES - 1][LED_COLS] = {{0}};
+volatile uint16_t fb_next_planes[GS_BCM_PLANES][LED_COLS] = {{0}};
 volatile uint8_t fb_grayscale = 0;
 volatile uint8_t gs_vsync_pending = 0;
 static volatile uint8_t gs_live_mode = 0;
@@ -352,7 +352,6 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		clock_active = 0;
 		gs_anim_stop();
 		mode = NORMAL;
-		fb_grayscale = 1;
 		btn_onOnePress(KEY1, NULL);
 		btn_onOnePress(KEY2, NULL);
 		btn_onLongPress(KEY1, NULL);
@@ -360,13 +359,19 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		return events ^ GS_LIVE_ENTER;
 	}
 
+	if (events & GS_LIVE_UNPACK) {
+		gs_live_process_pending();
+		fb_grayscale = 1;
+		return events ^ GS_LIVE_UNPACK;
+	}
+
 	if (events & GS_NOTIFY) {
 		int8_t st = gs_notify_status;
 		gs_notify_status = 0;
 		if (st > 0)
-			cdc_tx_poll((uint8_t *)"GM4A OK\n", 8, 50);
+			cdc_tx_poll((uint8_t *)"G16A OK\n", 8, 50);
 		else if (st < 0)
-			cdc_tx_poll((uint8_t *)"GM4A ERR\n", 9, 50);
+			cdc_tx_poll((uint8_t *)"G16A ERR\n", 9, 50);
 		return events ^ GS_NOTIFY;
 	}
 
@@ -456,14 +461,16 @@ static void stop_all_animation()
 	tmos_stop_task(common_taskid, ANI_FLASH);
 	tmos_stop_task(common_taskid, BLE_NEXT_STEP);
 	tmos_stop_task(common_taskid, GS_NEXT_STEP);
+	tmos_stop_task(common_taskid, GS_LIVE_ENTER);
+	tmos_stop_task(common_taskid, GS_LIVE_UNPACK);
+	gs_live_discard_pending();
 	gs_anim_stop();
 	gs_vsync_pending = 0;
 	gs_live_mode = 0;
 	fb_grayscale = 0;
 	memset(fb, 0, sizeof(fb));
-	memset((void *)fb_hi, 0, sizeof(fb_hi));
-	memset((void *)fb_next, 0, sizeof(fb_next));
-	memset((void *)fb_hi_next, 0, sizeof(fb_hi_next));
+	memset((void *)fb_bcm, 0, sizeof(fb_bcm));
+	memset((void *)fb_next_planes, 0, sizeof(fb_next_planes));
 }
 
 int streaming_enabled;
@@ -1020,7 +1027,8 @@ static void mode_setup_normal()
 		gs_vsync_pending = 0;
 		gs_live_mode = 0;
 		fb_grayscale = 0;
-		memset((void *)fb_hi, 0, sizeof(fb_hi));
+		memset((void *)fb_bcm, 0, sizeof(fb_bcm));
+		memset((void *)fb_next_planes, 0, sizeof(fb_next_planes));
 		reload_bmlist();
 		start_normal_animation();
 	}
@@ -1084,42 +1092,40 @@ static void wait_for_switch_on()
     poweroff(true);
 }
 
+__HIGH_CODE
 void gs_vsync_latch(void)
 {
 	if (!gs_vsync_pending)
 		return;
 	for (int k = 0; k < LED_COLS; k++) {
-		fb[k] = fb_next[k];
-		fb_hi[k] = fb_hi_next[k];
+		fb[k] = fb_next_planes[0][k];
+		for (int p = 0; p < GS_BCM_PLANES - 1; p++)
+			fb_bcm[p][k] = fb_next_planes[p + 1][k];
 	}
 	gs_vsync_pending = 0;
 }
 
-void gs_stage_frame(const uint16_t *lo, const uint16_t *hi)
+void gs_commit_packed_frame(const uint8_t *px)
 {
 	if (!fb_grayscale) {
 		gs_vsync_pending = 0;
-		for (int k = 0; k < LED_COLS; k++) {
-			fb[k] = lo[k];
-			fb_hi[k] = hi[k];
-		}
+		gs_unpack_pixels_to_planes(px, fb, fb_bcm);
 		return;
 	}
 	gs_vsync_pending = 0;
-	for (int k = 0; k < LED_COLS; k++) {
-		fb_next[k] = lo[k];
-		fb_hi_next[k] = hi[k];
-	}
+	gs_unpack_pixels_to_planes(px, fb_next_planes[0], &fb_next_planes[1]);
 	gs_vsync_pending = 1;
 }
 
 void gs_live_frame_received(void)
 {
-	fb_grayscale = 1;
-	if (!gs_live_mode) {
-		gs_live_mode = 1;
-		if (common_taskid != INVALID_TASK_ID)
-			tmos_set_event(common_taskid, GS_LIVE_ENTER);
+	if (common_taskid != INVALID_TASK_ID) {
+		uint16_t ev = GS_LIVE_UNPACK;
+		if (!gs_live_mode) {
+			gs_live_mode = 1;
+			ev |= GS_LIVE_ENTER;
+		}
+		tmos_set_event(common_taskid, ev);
 	}
 }
 
@@ -1175,6 +1181,7 @@ int main()
 	led_init();
 	TMR0_TimerInit((FREQ_SYS / 2000) / 2);
 	TMR0_ITCfg(ENABLE, TMR0_3_IT_CYC_END);
+	PFIC_SetPriority(TMR0_IRQn, 0x00);
 	PFIC_EnableIRQ(TMR0_IRQn);
 
 	bmlist_init(LED_COLS * 4);
@@ -1233,55 +1240,70 @@ __HIGH_CODE
 void TMR0_IRQHandler(void)
 {
 	static int i;
-	static uint8_t gs_dcol, gs_phase, was_gs;
+	static uint8_t gs_dcol, gs_phase, was_gs, gs_off_sub;
+	static uint32_t gs_off_ticks;
 	int state;
 
 	if (TMR0_GetITFlag(TMR0_3_IT_CYC_END)) {
 		TMR0_ClearITFlag(TMR0_3_IT_CYC_END);
 
 		if (fb_grayscale) {
+			if (gs_off_sub) {
+				leds_releaseall();
+				gs_off_sub = 0;
+				TMR0_TimerInit(gs_off_ticks);
+				return;
+			}
+
 			leds_releaseall();
 
 			if (gs_dcol == 0 && gs_phase == 0)
 				gs_vsync_latch();
 
 			uint8_t dcol = gs_dcol;
+			uint8_t phase = gs_phase;
 			int col = dcol << 1;
-			uint16_t lo1 = fb[col],     hi1 = fb_hi[col];
-			uint16_t lo2 = fb[col + 1], hi2 = fb_hi[col + 1];
 			uint16_t out1, out2;
-			uint32_t next_ticks;
-
-			if (gs_phase == 0) {
-				out1 = lo1 | hi1;
-				out2 = lo2 | hi2;
-				next_ticks = TMR0_GS_P0_TICKS;
-				gs_phase = 1;
-			} else if (gs_phase == 1) {
-				out1 = hi1;
-				out2 = hi2;
-				next_ticks = TMR0_GS_P1_TICKS;
-				gs_phase = 2;
+			if (phase == 0) {
+				out1 = fb[col];
+				out2 = fb[col + 1];
 			} else {
-				out1 = lo1 & hi1;
-				out2 = lo2 & hi2;
-				next_ticks = TMR0_GS_P2_TICKS;
+				out1 = fb_bcm[phase - 1][col];
+				out2 = fb_bcm[phase - 1][col + 1];
+			}
+			uint32_t phase_ticks = TMR0_GS_BASE_TICKS << phase;
+
+			gs_phase = phase + 1;
+			if (gs_phase >= GS_BCM_PLANES) {
 				gs_phase = 0;
 				gs_dcol++;
 				if ((gs_dcol << 1) >= LED_COLS)
 					gs_dcol = 0;
 			}
 
-			if (out1 | out2)
-				led_write2dcol(dcol, out1, out2);
-
-			TMR0_TimerInit(next_ticks);
+			if (out1 | out2) {
+				int n = led_write2dcol_gs(dcol, out1, out2);
+				uint32_t on_ticks = (phase_ticks * (uint32_t)(n + TMR0_GS_SAG_K))
+				                  / (uint32_t)(22 + TMR0_GS_SAG_K);
+				if (on_ticks < TMR0_GS_MIN_TICKS)
+					on_ticks = TMR0_GS_MIN_TICKS;
+				if (on_ticks + TMR0_GS_MIN_TICKS < phase_ticks) {
+					gs_off_ticks = phase_ticks - on_ticks;
+					gs_off_sub = 1;
+					TMR0_TimerInit(on_ticks);
+				} else {
+					TMR0_TimerInit(phase_ticks);
+				}
+			} else {
+				TMR0_TimerInit(phase_ticks);
+			}
 			was_gs = 1;
 		} else {
 			if (was_gs) {
 				was_gs = 0;
 				gs_dcol = 0;
 				gs_phase = 0;
+				gs_off_sub = 0;
 				TMR0_TimerInit(TMR0_1BIT_TICKS);
 			}
 

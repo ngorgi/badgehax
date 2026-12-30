@@ -889,17 +889,37 @@ static void key1_stuck(void)
 	check(seen.power_off, "OFF works when KEY1 looks pressed all the time");
 }
 
+static uint8_t get_bcm_val(int x, int y)
+{
+	uint8_t b = (fb[x] >> y) & 1u;
+	for (int p = 1; p < GS_BCM_PLANES; p++) {
+		if ((fb_bcm[p - 1][x] >> y) & 1u)
+			b |= (uint8_t)(1u << p);
+	}
+	return b;
+}
+
 static bool shows_gs(int offset)
 {
 	for (int y = 0; y < LED_ROWS; y++) {
 		for (int x = 0; x < LED_COLS; x++) {
-			uint8_t got = ((fb_hi[x] >> y & 1) << 1) | (fb[x] >> y & 1);
-			uint8_t exp = (x + y + offset) & 3;
-			if (got != exp)
+			uint8_t exp = (x + y + offset) & 0x0F;
+			if (get_bcm_val(x, y) != gs4_gamma_lut[exp])
 				return false;
 		}
 	}
 	return true;
+}
+
+static void pack_gs_pixels(uint8_t *dst, int offset)
+{
+	memset(dst, 0, GS_FRAME_BYTES);
+	for (int y = 0; y < LED_ROWS; y++) {
+		for (int x = 0; x < LED_COLS; x++) {
+			uint8_t v = (x + y + offset) & 0x0F;
+			dst[y * (LED_COLS / 2) + (x >> 1)] |= v << ((x & 1) * 4);
+		}
+	}
 }
 
 static int build_gs_anim(uint8_t *buf)
@@ -907,7 +927,7 @@ static int build_gs_anim(uint8_t *buf)
 	static const uint16_t delays[3] = { 60, 100, 80 };
 	uint32_t total = sizeof(gs_anim_hdr_t) + 3 * GS_FRAME_RECORD;
 	gs_anim_hdr_t hdr = {
-		.magic = { 'G', 'M', '4', 'A' },
+		.magic = { 'G', '1', '6', 'A' },
 		.version = GS_ANIM_VERSION,
 		.flags = 0,
 		.frame_count = 3,
@@ -921,13 +941,7 @@ static int build_gs_anim(uint8_t *buf)
 	for (int f = 0; f < 3; f++) {
 		buf[pos++] = delays[f] & 0xFF;
 		buf[pos++] = delays[f] >> 8;
-		memset(buf + pos, 0, GS_FRAME_BYTES);
-		for (int y = 0; y < LED_ROWS; y++) {
-			for (int x = 0; x < LED_COLS; x++) {
-				uint8_t v = (x + y + f) & 3;
-				buf[pos + y * 11 + (x >> 2)] |= v << ((x & 3) * 2);
-			}
-		}
+		pack_gs_pixels(buf + pos, f);
 		pos += GS_FRAME_BYTES;
 	}
 	return pos;
@@ -941,10 +955,10 @@ static void grayscale_anim(void)
 	start();
 	for (int at = 0; at < len; at += 64) {
 		int chunk = len - at < 64 ? len - at : 64;
-		check(legacy_usb_rx(buf + at, chunk) == 0, "grayscale chunk accepted");
+		check(legacy_usb_rx(buf + at, chunk) == 0, "4-bit grayscale chunk accepted");
 	}
 	run(20);
-	check(fb_grayscale == 1 && shows_gs(0), "frame 0 shows all 4 brightness levels");
+	check(fb_grayscale == 1 && shows_gs(0), "frame 0 shows all 16 gamma-mapped BCM levels");
 	run(60);
 	check(shows_gs(1), "frame 1 shown after 60 ms");
 	run(100);
@@ -956,20 +970,20 @@ static void grayscale_anim(void)
 	check(mode == MENU && fb_grayscale == 0, "menu switches back to 1-bit mode");
 	press(&key2, HOLD);
 	check(mode == NORMAL && fb_grayscale == 1 && (shows_gs(0) || shows_gs(1) || shows_gs(2)),
-			"returning to animation resumes grayscale mode");
+			"returning to animation resumes 4-bit grayscale mode");
 
-	// Oversized GM4A header must be rejected without corrupting stored animation
+	// Oversized G16A header (>130 frames) must be rejected without corrupting stored animation
 	gs_anim_hdr_t bad = {
-		.magic = { 'G', 'M', '4', 'A' },
+		.magic = { 'G', '1', '6', 'A' },
 		.version = GS_ANIM_VERSION,
 		.flags = 0,
-		.frame_count = 300,
+		.frame_count = GS_MAX_FRAMES + 1,
 		.default_delay = 100,
 		.reserved = 0,
-		.total_bytes = sizeof(gs_anim_hdr_t) + 300 * GS_FRAME_RECORD,
+		.total_bytes = sizeof(gs_anim_hdr_t) + (GS_MAX_FRAMES + 1) * GS_FRAME_RECORD,
 	};
-	check(legacy_usb_rx((uint8_t *)&bad, sizeof(bad)) < 0, "oversized GM4A rejected");
-	check(fb_grayscale == 1 && gs_anim_active(), "valid grayscale animation preserved");
+	check(legacy_usb_rx((uint8_t *)&bad, sizeof(bad)) < 0, "oversized G16A rejected");
+	check(fb_grayscale == 1 && gs_anim_active(), "valid 4-bit animation preserved");
 }
 
 static void grayscale_anim_after_restart(void)
@@ -977,7 +991,7 @@ static void grayscale_anim_after_restart(void)
 	start();
 	run(20);
 	check(fb_grayscale == 1 && (shows_gs(0) || shows_gs(1) || shows_gs(2)),
-			"grayscale animation persists after restart");
+			"4-bit grayscale animation persists after restart");
 
 	// Sending a legacy wang message switches cleanly back to 1-bit mode
 	check(send(still(1)) == 0, "legacy message accepted after grayscale");
@@ -985,24 +999,13 @@ static void grayscale_anim_after_restart(void)
 	check(fb_grayscale == 0 && shows(1), "legacy message replaces grayscale mode");
 }
 
-static void pack_gs_pixels(uint8_t *dst, int offset)
-{
-	memset(dst, 0, GS_FRAME_BYTES);
-	for (int y = 0; y < LED_ROWS; y++) {
-		for (int x = 0; x < LED_COLS; x++) {
-			uint8_t v = (x + y + offset) & 3;
-			dst[y * 11 + (x >> 2)] |= v << ((x & 3) * 2);
-		}
-	}
-}
-
 static void grayscale_vsync_and_live(void)
 {
-	// 1. Upload a 2-frame GM4A animation with 17 ms (~58 FPS) frame delay
+	// 1. Upload a 2-frame G16A animation with 17 ms (~58 FPS) frame delay
 	uint8_t anim[sizeof(gs_anim_hdr_t) + 2 * GS_FRAME_RECORD];
 	uint32_t total = sizeof(anim);
 	gs_anim_hdr_t hdr = {
-		.magic = { 'G', 'M', '4', 'A' },
+		.magic = { 'G', '1', '6', 'A' },
 		.version = GS_ANIM_VERSION,
 		.flags = 0,
 		.frame_count = 2,
@@ -1022,19 +1025,18 @@ static void grayscale_vsync_and_live(void)
 	start();
 	for (int at = 0; at < pos; at += 64) {
 		int chunk = pos - at < 64 ? pos - at : 64;
-		check(legacy_usb_rx(anim + at, chunk) == 0, "17ms GM4A chunk accepted");
+		check(legacy_usb_rx(anim + at, chunk) == 0, "17ms G16A chunk accepted");
 	}
 	run(5);
-	check(fb_grayscale == 1 && shows_gs(0), "17ms GM4A frame 0 displayed");
+	check(fb_grayscale == 1 && shows_gs(0), "17ms G16A frame 0 displayed");
 
-	// 2. Verify gs_anim_step returns 17 ms (not clamped to 20 ms) and stages behind vsync
+	// 2. Verify gs_anim_step returns 17 ms and stages behind 6-phase BCM vsync
 	uint16_t ret_delay = gs_anim_step();
 	check(ret_delay == 17, "GS_MIN_DELAY_MS allows 17 ms (~58 FPS)");
 	check(gs_vsync_pending == 1 && shows_gs(0),
-			"frame staged without tearing active framebuffer");
+			"frame staged without tearing active BCM planes");
 
-	// Advance TMR0_IRQHandler out of phase (dcol=0,phase=0 -> latches now; verify next!)
-	// First latch current pending frame to reset to dcol=0,phase=1
+	// dcol=0, phase=0 -> latches now
 	TMR0_IRQHandler();
 	check(gs_vsync_pending == 0 && shows_gs(1),
 			"vsync latches pending frame at dcol=0 phase=0");
@@ -1043,42 +1045,44 @@ static void grayscale_vsync_and_live(void)
 	gs_anim_step();
 	check(gs_vsync_pending == 1 && shows_gs(1),
 			"mid-scan staged frame waits for vsync");
-	TMR0_IRQHandler(); // phase 1
-	TMR0_IRQHandler(); // phase 2
-	TMR0_IRQHandler(); // dcol=1 phase 0
+	for (int t = 0; t < 6; t++)
+		TMR0_IRQHandler(); // finish dcol=0 phases 1..5 and dcol=1 phase 0
 	check(gs_vsync_pending == 1 && shows_gs(1),
-			"mid-scan TMR0 ticks do not tear active framebuffer");
+			"mid-scan TMR0 ticks do not tear active BCM planes");
 
-	// Run remaining ticks until dcol wraps back to 0 (22 dcols * 3 phases = 66 total)
-	for (int t = 0; t < 66 && gs_vsync_pending; t++)
+	// Run remaining ticks until dcol wraps back to 0 (22 dcols * 6 phases * up to 2 sub-ticks)
+	for (int t = 0; t < 264 && gs_vsync_pending; t++)
 		TMR0_IRQHandler();
 	check(gs_vsync_pending == 0 && shows_gs(0),
-			"wrapped scan latches pending frame cleanly");
+			"wrapped 6-phase BCM scan latches pending frame cleanly");
 
-	// 3. Send a single 125-byte GM4F live frame split 64 + 61 bytes; flash must be untouched
+	// 3. Send a single 246-byte G16F live frame split into 64+64+64+54 byte chunks; flash untouched
 	uint8_t live1[GS_LIVE_PACKET_SIZE];
 	memcpy(live1, GS_LIVE_MAGIC, 4);
-	pack_gs_pixels(live1 + 4, 3);
-	check(legacy_usb_rx(live1, 64) == 0, "GM4F part 1 accepted");
-	check(legacy_usb_rx(live1 + 64, 61) == 0, "GM4F part 2 accepted");
+	pack_gs_pixels(live1 + 4, 7);
+	for (int at = 0; at < (int)sizeof(live1); at += 64) {
+		int chunk = (int)sizeof(live1) - at < 64 ? (int)sizeof(live1) - at : 64;
+		check(legacy_usb_rx(live1 + at, chunk) == 0, "G16F chunk accepted");
+	}
+	check(gs_vsync_pending == 0 && shows_gs(0), "G16F unpack deferred out of USB ISR");
 	run(20);
-	check(fb_grayscale == 1 && shows_gs(3), "split GM4F live frame displayed");
+	check(fb_grayscale == 1 && shows_gs(7), "split G16F live frame displayed");
 	check(memcmp(flash, GS_ANIM_MAGIC, 4) == 0,
-			"live GM4F stream does not overwrite flash");
+			"live G16F stream does not overwrite flash");
 
-	// 4. Send two coalesced GM4F frames (250 bytes) in 64-byte chunks (tests 3-byte split header!)
+	// 4. Send two coalesced G16F frames (492 bytes) in 64-byte chunks (tests split header!)
 	uint8_t live2[GS_LIVE_PACKET_SIZE * 2];
 	memcpy(live2, GS_LIVE_MAGIC, 4);
-	pack_gs_pixels(live2 + 4, 1);
+	pack_gs_pixels(live2 + 4, 3);
 	memcpy(live2 + GS_LIVE_PACKET_SIZE, GS_LIVE_MAGIC, 4);
-	pack_gs_pixels(live2 + GS_LIVE_PACKET_SIZE + 4, 2);
+	pack_gs_pixels(live2 + GS_LIVE_PACKET_SIZE + 4, 11);
 	for (int at = 0; at < (int)sizeof(live2); at += 64) {
 		int chunk = (int)sizeof(live2) - at < 64 ? (int)sizeof(live2) - at : 64;
-		check(legacy_usb_rx(live2 + at, chunk) == 0, "coalesced GM4F chunk accepted");
+		check(legacy_usb_rx(live2 + at, chunk) == 0, "coalesced G16F chunk accepted");
 	}
 	run(20);
-	check(fb_grayscale == 1 && shows_gs(2),
-			"coalesced GM4F frames across 64B boundary display cleanly");
+	check(fb_grayscale == 1 && shows_gs(11),
+			"coalesced G16F frames across 64B boundary display cleanly");
 }
 
 static void without_key1(void)

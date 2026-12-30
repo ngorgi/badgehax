@@ -60,12 +60,24 @@ try:
 except AttributeError:
     RESAMPLE = Image.LANCZOS
 
-# LED matrix color palette (off, dim, mid, bright) matching red SMD badge LEDs
+# 16-level LED matrix color palette (0..15) matching red SMD badge LEDs
 LED_COLORS = {
-    0: "#1a0a0a",
-    1: "#5e1515",
-    2: "#be2620",
-    3: "#ff4b3a",
+    0:  "#1a0808",
+    1:  "#2b0c0b",
+    2:  "#3c100f",
+    3:  "#4d1412",
+    4:  "#5f1816",
+    5:  "#701c1a",
+    6:  "#81211d",
+    7:  "#922521",
+    8:  "#a32a24",
+    9:  "#b42f28",
+    10: "#c4342c",
+    11: "#d33930",
+    12: "#e03e33",
+    13: "#ec4336",
+    14: "#f64738",
+    15: "#ff4b3a",
 }
 
 DEFAULT_BBOX = (0.05, 0.225, 0.95, 0.775)  # centered 4:1 box on 16:9 frame
@@ -115,15 +127,19 @@ def _nearest_index(val: float, palette: np.ndarray) -> int:
 
 
 def _quantize_dither(arr: np.ndarray, dither: str, levels_mode: str) -> np.ndarray:
-    """Quantize float32 [0, 1] array (11x44) into uint8 levels in {0,1,2,3} or {0,1,3}."""
+    """Quantize float32 [0, 1] array (11x44) into uint8 4-bit levels in 0..15."""
     if levels_mode == "3":
         palette = np.array([0.0, 1.0 / 3.0, 1.0], dtype=np.float32)
-        level_map = np.array([0, 1, 3], dtype=np.uint8)
+        level_map = np.array([0, 5, 15], dtype=np.uint8)
         spread = 0.36
-    else:
+    elif levels_mode == "4":
         palette = np.array([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0], dtype=np.float32)
-        level_map = np.array([0, 1, 2, 3], dtype=np.uint8)
+        level_map = np.array([0, 5, 10, 15], dtype=np.uint8)
         spread = 1.0 / 3.0
+    else:
+        palette = np.linspace(0.0, 1.0, 16, dtype=np.float32)
+        level_map = np.arange(16, dtype=np.uint8)
+        spread = 1.0 / 15.0
 
     if dither == "none":
         idx = np.argmin(np.abs(arr[:, :, None] - palette[None, None, :]), axis=2)
@@ -448,7 +464,7 @@ class BadgeStreamer:
             with self._lock:
                 self._snapshot_result = "Snapshot failed: badge not connected"
             return
-        payload = send_gif.build_gm4a([(levels, 100)], 100)
+        payload = send_gif.build_g16a([(levels, 100)], 100)
         try:
             with self._ser_lock:
                 assert self._ser is not None
@@ -465,11 +481,11 @@ class BadgeStreamer:
                     if not line:
                         continue
                     text = line.decode("utf-8", errors="replace").strip()
-                    if "GM4A OK" in text:
-                        ack = "saved to flash (GM4A OK)"
+                    if "G16A OK" in text:
+                        ack = "saved to flash (G16A OK)"
                         break
-                    if "GM4A ERR" in text:
-                        ack = "badge error (GM4A ERR)"
+                    if "G16A ERR" in text:
+                        ack = "badge error (G16A ERR)"
                         break
             with self._lock:
                 self._snapshot_result = f"Snapshot {ack}"
@@ -521,8 +537,8 @@ class BadgeStreamer:
             try:
                 with self._ser_lock:
                     assert self._ser is not None
-                    self._ser.write(pkt[:64])
-                    self._ser.write(pkt[64:])
+                    for off in range(0, len(pkt), 64):
+                        self._ser.write(pkt[off : off + 64])
                     self._ser.flush()
                 sent_count += 1
                 self.status_text = f"Streaming: {self.active_port}"
@@ -581,7 +597,7 @@ class WebcamApp:
         self.var_stream = tk.BooleanVar(value=True)
         self.var_lock_aspect = tk.BooleanVar(value=True)
         self.var_dither = tk.StringVar(value=dither if dither in ("none", "bayer", "floyd", "atkinson") else "bayer")
-        self.var_levels = tk.StringVar(value="4")
+        self.var_levels = tk.StringVar(value="16")
         self.var_brightness = tk.DoubleVar(value=0.0)
         self.var_contrast = tk.DoubleVar(value=1.2)
         self.var_gamma = tk.DoubleVar(value=max(0.3, min(3.0, gamma)))
@@ -792,7 +808,7 @@ class WebcamApp:
         section("BRIGHTNESS LEVELS")
         lrow = tk.Frame(side, bg=panel)
         lrow.pack(fill="x")
-        for label, val in (("4 levels (0,1,2,3)", "4"), ("3 levels (0,1,3)", "3")):
+        for label, val in (("16-lvl", "16"), ("4-lvl", "4"), ("3-lvl", "3")):
             tk.Radiobutton(
                 lrow,
                 text=label,
@@ -805,7 +821,7 @@ class WebcamApp:
                 selectcolor="#18181c",
                 highlightthickness=0,
                 font=("sans-serif", 8),
-            ).pack(side="left", padx=(0, 6))
+            ).pack(side="left", padx=(0, 8))
 
         # Sliders
         section("IMAGE ADJUSTMENTS")
@@ -862,7 +878,7 @@ class WebcamApp:
         self.var_edge.set(0.3)
         self.var_fps.set(30)
         self.var_dither.set("bayer")
-        self.var_levels.set("4")
+        self.var_levels.set("16")
         self.var_mirror.set(True)
         self.var_autolevel.set(False)
         self.var_invert.set(False)

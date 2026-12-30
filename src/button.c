@@ -194,6 +194,7 @@ void btn_init()
 
 	TMR3_TimerInit(FREQ_SYS/BUTTON_SCAN_FREQ);
 	TMR3_ITCfg(ENABLE, TMR0_3_IT_CYC_END);
+	PFIC_SetPriority(TMR3_IRQn, 0x80);
 	PFIC_EnableIRQ(TMR3_IRQn);
 }
 

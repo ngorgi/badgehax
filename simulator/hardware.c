@@ -423,3 +423,9 @@ void led_write2dcol(int column, uint16_t first, uint16_t second)
 {
 	(void)column, (void)first, (void)second;
 }
+
+int led_write2dcol_gs(int column, uint16_t first, uint16_t second)
+{
+	(void)column;
+	return __builtin_popcount(first & 0x7FF) + __builtin_popcount(second & 0x7FF);
+}

@@ -5,20 +5,21 @@
 
 #include "leddrv.h"
 
-#define GS_ANIM_MAGIC       "GM4A"
-#define GS_LIVE_MAGIC       "GM4F"
+#define GS_ANIM_MAGIC       "G16A"
+#define GS_LIVE_MAGIC       "G16F"
 #define GS_ANIM_VERSION     (1)
-#define GS_FRAME_BYTES      (LED_COLS * LED_ROWS * 2 / 8) /* 121 bytes, 2bpp packed */
+#define GS_BCM_PLANES       (6)                           /* 6-bit linear BCM (0..63) */
+#define GS_FRAME_BYTES      (LED_COLS * LED_ROWS * 4 / 8) /* 242 bytes, 4bpp packed */
 #define GS_FRAME_RECORD     (2 + GS_FRAME_BYTES)          /* 2-byte LE delay_ms + pixels */
-#define GS_LIVE_PACKET_SIZE (4 + GS_FRAME_BYTES)          /* "GM4F" + 121-byte 2bpp frame */
+#define GS_LIVE_PACKET_SIZE (4 + GS_FRAME_BYTES)          /* "G16F" + 242-byte 4bpp frame */
 #define GS_FLASH_MAX_BYTES  (0x7C00)                      /* strictly below offlog @ 0x7C00 */
 #define GS_MAX_FRAMES       ((GS_FLASH_MAX_BYTES - sizeof(gs_anim_hdr_t)) / GS_FRAME_RECORD)
 
-#define GS_MIN_DELAY_MS     (17)                          /* ~58 FPS scan rate */
+#define GS_MIN_DELAY_MS     (17)                          /* ~58.8 FPS */
 #define GS_MAX_DELAY_MS     (10000)
 
 typedef struct {
-	uint8_t  magic[4];      /* "GM4A" */
+	uint8_t  magic[4];      /* "G16A" */
 	uint8_t  version;       /* 1 */
 	uint8_t  flags;         /* 0 */
 	uint16_t frame_count;   /* 1..GS_MAX_FRAMES */
@@ -27,12 +28,14 @@ typedef struct {
 	uint32_t total_bytes;   /* sizeof(gs_anim_hdr_t) + frame_count * GS_FRAME_RECORD */
 } __attribute__((packed)) gs_anim_hdr_t;
 
+extern const uint8_t gs4_gamma_lut[16];
+
 /* Streaming RX over USB.
  * Returns:
  *   0  - not a grayscale stream (pass buffer to legacy handler)
  *   2  - grayscale chunk accepted, more expected
- *   1  - GM4A animation complete and atomically committed to flash
- *   3  - one or more GM4F live RAM frames unpacked and staged
+ *   1  - G16A animation complete and atomically committed to flash
+ *   3  - one or more G16F live RAM frames queued for main-loop unpacking
  *  <0  - error (invalid header, overflow, flash write/erase error)
  */
 int gs_rx_feed(const uint8_t *buf, uint16_t len);
@@ -40,11 +43,17 @@ uint8_t gs_rx_is_active(void);
 uint32_t gs_rx_bytes(void);
 void gs_rx_abort(void);
 
-/* Unpack 121-byte row-major 2bpp pixels into lo/hi column bitplanes. */
-void gs_unpack_pixels(const uint8_t *px, uint16_t *lo, uint16_t *hi);
+/* Deferred live G16F frame handling (main-loop context). */
+void gs_live_process_pending(void);
+void gs_live_discard_pending(void);
 
-/* Implemented in main.c: stages unpacked bitplanes for vsync flip. */
-void gs_stage_frame(const uint16_t *lo, const uint16_t *hi);
+/* Unpack 242-byte row-major 4bpp pixels into gamma-corrected 6-bit BCM planes. */
+void gs_unpack_pixels_to_planes(const uint8_t *px,
+                                volatile uint16_t *p0,
+                                volatile uint16_t p_hi[GS_BCM_PLANES - 1][LED_COLS]);
+
+/* Implemented in main.c: unpacks directly into active or vsync shadow planes. */
+void gs_commit_packed_frame(const uint8_t *px);
 
 /* Playback from Data-Flash. */
 int gs_anim_load(void);
