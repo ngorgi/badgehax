@@ -98,6 +98,7 @@ src/game.c \
 src/flappy.c \
 src/pong.c \
 src/blelink.c \
+src/decaydiag.c \
 src/charging.c \
 
 # Aux buttons (KEY3/KEY4) only exist on 4-key hardware

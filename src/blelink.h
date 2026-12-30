@@ -6,8 +6,13 @@
 #define BLELINK_NONE      (0)
 #define BLELINK_ARC       (1)
 #define BLELINK_KOI       (2)
+#define BLELINK_OPTICAL   (3)
 
 #define BLELINK_MAX_PEERS (7) /* up to 8 badges total (88x44 virtual pond) */
+
+#define OPT_FLAG_IS_SCANNER  (1u << 0)
+#define OPT_FLAG_CAL_ACTIVE  (1u << 1)
+#define OPT_FLAG_VALID_POS   (1u << 2)
 
 typedef struct {
 	uint8_t  magic[2];   /* 'B', 'L' */
@@ -21,6 +26,18 @@ typedef struct {
 	uint8_t  slot_hint;  /* KOI: claimed slot (0..7, or 0xFF = default/unclaimed) */
 	uint16_t slot_ver;   /* KOI: Lamport version for distributed slot negotiation */
 } __attribute__((packed)) ble_link_pkt_t;
+
+typedef struct {
+	uint8_t  magic[2];   /* 'B', 'L' */
+	uint8_t  mode;       /* BLELINK_OPTICAL */
+	uint8_t  seq;        /* incrementing tx counter */
+	uint8_t  flags;      /* OPT_FLAG_* */
+	uint8_t  cal_seq;    /* scanner: completed cal seq | display: requested cal seq */
+	uint16_t role_ver;   /* Lamport version for scanner role handoff */
+	uint8_t  pos_q2;     /* centroid in quarter-pixels (0..172 -> x=pos_q2/4, 0xFF=none) */
+	uint8_t  peak_lvl;   /* peak intensity 0..255 */
+	uint8_t  zones[11];  /* 22 zones packed 4-bit (0..15): lo nibble=2*i, hi nibble=2*i+1 */
+} __attribute__((packed)) ble_opt_pkt_t;
 
 void ble_link_init(void);
 void ble_link_start(uint8_t mode);
@@ -37,5 +54,6 @@ uint8_t ble_link_my_slot(void);
 int8_t  ble_link_rssi_dbm(void);
 void    ble_link_arc_range(int8_t *rmin, int8_t *rmax, uint8_t *prox);
 uint8_t ble_link_id_overlay_active(void);
+uint8_t ble_link_opt_is_scanner(void);
 
 #endif /* __BLELINK_H__ */

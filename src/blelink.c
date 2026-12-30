@@ -7,12 +7,14 @@
 #include "blelink.h"
 #include "ble/setup.h"
 #include "button.h"
+#include "decaydiag.h"
 #include "font.h"
 #include "gsanim.h"
 #include "leddrv.h"
 
 #define EVT_FRAME_TICK   (1 << 0)
 #define EVT_BEACON_TICK  (1 << 1)
+#define EVT_OPT_SCAN     (1 << 2)
 
 #define FRAME_PERIOD_MS  (33)   /* ~30 FPS */
 #define BEACON_PERIOD_MS (100)  /* refresh ADV payload every 100 ms */
@@ -151,6 +153,49 @@ static uint8_t  ripple_seq = 0;
 static uint8_t  last_rx_ripple_x = 22;
 static uint8_t  last_rx_ripple_y = 5;
 static ripple_t ripples[MAX_RIPPLES];
+
+/* OPTICAL constants & state (reuses link_taskid & RF_PHY) */
+#define OPT_DCOLS        (LED_COLS / 2)
+#define OPT_MAX_ITERS    (400000u)
+#define OPT_GRACE_FRAMES (18) /* ~600 ms pull-away window after KEY1/KEY2 */
+#define OPT_HUD_FRAMES   (28) /* ~0.9 s role/cal HUD */
+
+#define OPT_CAL_NONE     (0)
+#define OPT_CAL_GRACE    (1)
+#define OPT_CAL_SWEEPING (2)
+#define OPT_CAL_READY    (3)
+
+static uint8_t  opt_is_scanner = 0;
+static uint8_t  opt_hw_scanning = 0;
+static uint8_t  opt_cal_state = OPT_CAL_NONE;
+static uint8_t  opt_scan_col = 0;
+static uint8_t  opt_grace_ticks = 0;
+static uint8_t  opt_grace_is_cal = 0;
+static uint16_t opt_role_ver = 0;
+static uint16_t opt_max_role_ver = 0;
+static uint8_t  opt_cal_seq = 0;
+static uint8_t  opt_req_cal_seq = 0;
+static uint8_t  opt_remote_cal_seen = 0;
+static uint8_t  opt_peer_seen = 0;
+static uint8_t  opt_hud_timer = 0;
+static uint8_t  opt_hud_kind = 0; /* 1 = "DISP", 2 = "CAL" */
+static uint8_t  opt_rx_flags = 0;
+static uint8_t  opt_rx_pos_q2 = 0xFF;
+static uint8_t  opt_rx_peak = 0;
+static uint8_t  opt_tx_pos_q2 = 0xFF;
+static uint8_t  opt_tx_peak = 0;
+static int16_t  opt_cursor_x_q4 = 0;
+static uint8_t  opt_cursor_vis = 0;
+static uint32_t opt_scanner_last_ms = 0;
+
+static volatile uint8_t opt_demote_pending = 0;
+static volatile uint8_t opt_remote_cal_pending = 0;
+
+static uint32_t opt_base[OPT_DCOLS];
+static uint32_t opt_raw[OPT_DCOLS];
+static uint8_t  opt_tx_zones[OPT_DCOLS];
+static uint8_t  opt_rx_zones[OPT_DCOLS];
+static uint16_t opt_disp_q4[OPT_DCOLS];
 
 static void set_max(uint8_t buf[LED_ROWS][LED_COLS], int x, int y, int v)
 {
@@ -850,6 +895,302 @@ static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 	}
 }
 
+static void draw_str_5x7(uint8_t buf[LED_ROWS][LED_COLS], const char *s, int col, int row, int bright)
+{
+	while (*s) {
+		draw_char_5x7(buf, *s++, col, row, bright);
+		col += 6;
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* Effect 3: 2-Badge Optical Reverse-Bias Scanner / Display (RF_PHY 2 Mbps)  */
+/* ------------------------------------------------------------------------- */
+static void build_opt_beacon(ble_opt_pkt_t *pkt)
+{
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->magic[0] = 'B';
+	pkt->magic[1] = 'L';
+	pkt->mode = BLELINK_OPTICAL;
+	pkt->seq = ++tx_seq;
+	pkt->role_ver = opt_role_ver;
+	if (opt_is_scanner) {
+		pkt->flags = OPT_FLAG_IS_SCANNER;
+		if (opt_cal_state != OPT_CAL_READY)
+			pkt->flags |= OPT_FLAG_CAL_ACTIVE;
+		else if (opt_tx_pos_q2 != 0xFF)
+			pkt->flags |= OPT_FLAG_VALID_POS;
+		pkt->cal_seq = opt_cal_seq;
+		pkt->pos_q2 = opt_tx_pos_q2;
+		pkt->peak_lvl = opt_tx_peak;
+		for (int i = 0; i < 11; i++) {
+			uint8_t lo = opt_tx_zones[i * 2] & 0x0Fu;
+			uint8_t hi = opt_tx_zones[i * 2 + 1] & 0x0Fu;
+			pkt->zones[i] = (uint8_t)(lo | (hi << 4));
+		}
+	} else {
+		pkt->flags = 0;
+		pkt->cal_seq = opt_req_cal_seq;
+		pkt->pos_q2 = 0xFF;
+		pkt->peak_lvl = 0;
+	}
+}
+
+static void opt_push_beacon(void)
+{
+	ble_opt_pkt_t pkt;
+	build_opt_beacon(&pkt);
+	ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
+}
+
+static void opt_stop_hw_scan(void)
+{
+	if (opt_hw_scanning) {
+		opt_hw_scanning = 0;
+		if (link_taskid != INVALID_TASK_ID)
+			tmos_stop_task(link_taskid, EVT_OPT_SCAN);
+		decay_optical_exit();
+	}
+}
+
+static void opt_compute_tx_zones(void)
+{
+	uint32_t excess[OPT_DCOLS];
+	uint32_t max_excess = 0;
+	uint8_t max_lvl = 0;
+
+	for (int i = 0; i < OPT_DCOLS; i++) {
+		uint32_t base = opt_base[i] < 20000u ? 20000u : opt_base[i];
+		int32_t diff = (int32_t)opt_raw[i] - (int32_t)base;
+		uint32_t mag = (uint32_t)(diff < 0 ? -diff : diff);
+		uint32_t dead = base / 12u;
+		if (dead < 10000u)
+			dead = 10000u;
+		uint32_t ex = (mag > dead) ? (mag - dead) : 0u;
+		uint32_t span = (base * 3u) / 8u;
+		if (span < 25000u)
+			span = 25000u;
+		uint32_t lvl = (ex * 15u + span / 2u) / span;
+		if (lvl > 15u)
+			lvl = 15u;
+		excess[i] = ex;
+		opt_tx_zones[i] = (uint8_t)lvl;
+		if (ex > max_excess)
+			max_excess = ex;
+		if (lvl > max_lvl)
+			max_lvl = (uint8_t)lvl;
+	}
+
+	if (max_excess == 0u) {
+		opt_tx_pos_q2 = 0xFF;
+		opt_tx_peak = 0;
+		return;
+	}
+
+	uint32_t thr = max_excess / 4u;
+	uint32_t wsum = 0;
+	uint32_t xwsum = 0;
+	for (int i = 0; i < OPT_DCOLS; i++) {
+		if (excess[i] > 0u && excess[i] >= thr) {
+			uint32_t w = (excess[i] >> 4) + 1u;
+			wsum += w;
+			xwsum += (uint32_t)i * w;
+		}
+	}
+
+	if (wsum == 0u) {
+		opt_tx_pos_q2 = 0xFF;
+		opt_tx_peak = 0;
+		return;
+	}
+
+	uint32_t pos = ((xwsum * 8u + wsum / 2u) / wsum) + 4u;
+	if (pos > 172u)
+		pos = 172u;
+	opt_tx_pos_q2 = (uint8_t)pos;
+	opt_tx_peak = (uint8_t)(max_lvl * 17u);
+}
+
+static void opt_begin_scanner(uint8_t with_grace)
+{
+	uint16_t base_ver = (opt_max_role_ver > opt_role_ver) ? opt_max_role_ver : opt_role_ver;
+	opt_role_ver = (uint16_t)(base_ver + 1u);
+	if (opt_role_ver == 0)
+		opt_role_ver = 1;
+
+	opt_is_scanner = 1;
+	opt_demote_pending = 0;
+	opt_remote_cal_pending = 0;
+	opt_tx_pos_q2 = 0xFF;
+	opt_tx_peak = 0;
+	memset(opt_tx_zones, 0, sizeof(opt_tx_zones));
+
+	opt_stop_hw_scan();
+	opt_cal_state = OPT_CAL_GRACE;
+	opt_grace_ticks = with_grace ? OPT_GRACE_FRAMES : 1;
+	opt_grace_is_cal = 0;
+	opt_push_beacon();
+}
+
+static void opt_step_down_to_display(uint8_t bump_ver)
+{
+	opt_stop_hw_scan();
+	opt_is_scanner = 0;
+	opt_cal_state = OPT_CAL_NONE;
+	opt_grace_ticks = 0;
+	opt_hud_timer = OPT_HUD_FRAMES;
+	opt_hud_kind = 1; /* "DISP" */
+	memset(opt_disp_q4, 0, sizeof(opt_disp_q4));
+	memset(opt_rx_zones, 0, sizeof(opt_rx_zones));
+	opt_rx_pos_q2 = 0xFF;
+	opt_cursor_vis = 0;
+
+	if (bump_ver) {
+		uint16_t base_ver = (opt_max_role_ver > opt_role_ver) ? opt_max_role_ver : opt_role_ver;
+		opt_role_ver = (uint16_t)(base_ver + 1u);
+		if (opt_role_ver == 0)
+			opt_role_ver = 1;
+	}
+	opt_push_beacon();
+}
+
+static void opt_start_calibrate(uint8_t with_grace)
+{
+	memset(opt_tx_zones, 0, sizeof(opt_tx_zones));
+	opt_tx_pos_q2 = 0xFF;
+	opt_tx_peak = 0;
+	opt_scan_col = 0;
+
+	if (with_grace) {
+		opt_stop_hw_scan();
+		opt_cal_state = OPT_CAL_GRACE;
+		opt_grace_ticks = OPT_GRACE_FRAMES;
+		opt_grace_is_cal = 1;
+	} else {
+		if (!opt_hw_scanning) {
+			decay_optical_enter();
+			opt_hw_scanning = 1;
+		}
+		opt_cal_state = OPT_CAL_SWEEPING;
+		if (link_taskid != INVALID_TASK_ID)
+			tmos_start_task(link_taskid, EVT_OPT_SCAN, 1);
+	}
+	opt_push_beacon();
+}
+
+static void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
+{
+	memset(buf, 0, LED_ROWS * LED_COLS);
+
+	if (opt_is_scanner) {
+		const char *lbl = opt_grace_is_cal ? "CAL" : "SCAN";
+		int lx = opt_grace_is_cal ? 13 : 10;
+		draw_str_5x7(buf, lbl, lx, 1, 15);
+		int bar_w = (opt_grace_ticks * LED_COLS) / OPT_GRACE_FRAMES;
+		if (bar_w > LED_COLS)
+			bar_w = LED_COLS;
+		int x0 = (LED_COLS - bar_w) / 2;
+		for (int x = x0; x < x0 + bar_w; x++)
+			buf[10][x] = 15;
+		return;
+	}
+
+	if (!opt_peer_seen || (int32_t)(sim_ms - opt_scanner_last_ms) > PEER_TIMEOUT_MS) {
+		int br = 9 + (isin64((int)sim_tick * 2) * 4) / 127;
+		draw_str_5x7(buf, "OPTIC", 7, 2, br);
+		int dot_x = (int)((sim_tick / 2u) % (uint32_t)LED_COLS);
+		set_max(buf, dot_x, 10, 15);
+		if (dot_x > 0) set_max(buf, dot_x - 1, 10, 7);
+		if (dot_x < LED_COLS - 1) set_max(buf, dot_x + 1, 10, 7);
+		return;
+	}
+
+	if (opt_rx_flags & OPT_FLAG_CAL_ACTIVE) {
+		draw_str_5x7(buf, "CAL", 13, 2, 15);
+		int pos = (int)((sim_tick * 2u) % (uint32_t)(LED_COLS * 2));
+		int sx = pos < LED_COLS ? pos : (LED_COLS * 2 - 1 - pos);
+		splat_soft(buf, sx << 4, 10 << 4, 48, 15, 0);
+	} else {
+		for (int i = 0; i < OPT_DCOLS; i++) {
+			int target = (int)opt_rx_zones[i] << 4;
+			int cur = (int)opt_disp_q4[i];
+			cur += (target - cur) / 2;
+			if (cur < 0) cur = 0;
+			if (cur > 240) cur = 240;
+			opt_disp_q4[i] = (uint16_t)cur;
+		}
+
+		for (int x = 0; x < LED_COLS; x++) {
+			int z = x >> 1;
+			int v_q4 = opt_disp_q4[z];
+			if ((x & 1) && z + 1 < OPT_DCOLS)
+				v_q4 = (v_q4 + opt_disp_q4[z + 1]) >> 1;
+			else if (!(x & 1) && z > 0)
+				v_q4 = (v_q4 * 3 + opt_disp_q4[z - 1]) >> 2;
+
+			if (v_q4 <= 4)
+				continue;
+
+			int h_q4 = (v_q4 * 10) / 15; /* 0..160 (rows y=10..1) */
+			for (int y = LED_ROWS - 1; y >= 1; y--) {
+				int dy_q4 = ((LED_ROWS - 1) - y) << 4;
+				if (dy_q4 >= h_q4 + 16)
+					break;
+				int b;
+				if (dy_q4 + 16 <= h_q4) {
+					int dist_top = h_q4 - dy_q4;
+					b = dist_top < 24 ? 15 : (4 + (11 * (160 - dist_top)) / 160);
+				} else {
+					int frac = h_q4 - dy_q4;
+					b = (frac * 15) / 16;
+				}
+				if (b > 0)
+					set_max(buf, x, y, b);
+			}
+		}
+
+		if ((opt_rx_flags & OPT_FLAG_VALID_POS) && opt_rx_pos_q2 <= 172u) {
+			int target_x_q4 = (int)opt_rx_pos_q2 << 2;
+			if (opt_cursor_vis == 0)
+				opt_cursor_x_q4 = target_x_q4;
+			else
+				opt_cursor_x_q4 = (int16_t)(opt_cursor_x_q4 + (target_x_q4 - opt_cursor_x_q4) / 2);
+			if (opt_cursor_vis < 15)
+				opt_cursor_vis = (uint8_t)(opt_cursor_vis + 3 > 15 ? 15 : opt_cursor_vis + 3);
+		} else if (opt_cursor_vis > 0) {
+			opt_cursor_vis = (uint8_t)(opt_cursor_vis > 2 ? opt_cursor_vis - 2 : 0);
+		}
+
+		if (opt_cursor_vis > 0) {
+			splat_soft(buf, opt_cursor_x_q4, 3 << 4, 24, opt_cursor_vis, 1);
+			int px = (opt_cursor_x_q4 + 8) >> 4;
+			if (px < 0) px = 0;
+			if (px >= LED_COLS) px = LED_COLS - 1;
+			set_max(buf, px, 0, opt_cursor_vis);
+			if (px > 0) set_max(buf, px - 1, 0, opt_cursor_vis / 2);
+			if (px < LED_COLS - 1) set_max(buf, px + 1, 0, opt_cursor_vis / 2);
+		}
+	}
+
+	if (opt_hud_timer > 0) {
+		opt_hud_timer--;
+		int bright = opt_hud_timer < 8 ? (opt_hud_timer * 15 + 7) / 8 : 15;
+		int border_b = (bright * 4) / 15;
+		const char *lbl = (opt_hud_kind == 2) ? "CAL" : "DISP";
+		int lx = (opt_hud_kind == 2) ? 13 : 10;
+
+		for (int y = 1; y <= 9; y++) {
+			for (int x = 8; x <= 35; x++) {
+				if (y == 1 || y == 9 || x == 8 || x == 35)
+					buf[y][x] = (uint8_t)border_b;
+				else
+					buf[y][x] = 0;
+			}
+		}
+		draw_str_5x7(buf, lbl, lx, 2, bright);
+	}
+}
+
 static void render_and_submit(void)
 {
 	uint8_t buf[LED_ROWS][LED_COLS];
@@ -859,6 +1200,8 @@ static void render_and_submit(void)
 		render_arc(buf);
 	else if (active_mode == BLELINK_KOI)
 		render_koi(buf);
+	else if (active_mode == BLELINK_OPTICAL)
+		render_optical(buf);
 	else
 		return;
 
@@ -915,6 +1258,11 @@ static void on_key1(void)
 		arc_flip ^= 1;
 	} else if (active_mode == BLELINK_KOI) {
 		koi_move_slot(1);
+	} else if (active_mode == BLELINK_OPTICAL) {
+		if (!opt_is_scanner)
+			opt_begin_scanner(1);
+		else
+			opt_step_down_to_display(1);
 	}
 }
 
@@ -928,12 +1276,49 @@ static void on_key2(void)
 		ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
 	} else if (active_mode == BLELINK_KOI) {
 		koi_move_slot(0);
+	} else if (active_mode == BLELINK_OPTICAL) {
+		if (opt_is_scanner) {
+			opt_start_calibrate(1);
+		} else {
+			opt_req_cal_seq++;
+			if (opt_req_cal_seq == 0)
+				opt_req_cal_seq = 1;
+			opt_hud_timer = OPT_HUD_FRAMES;
+			opt_hud_kind = 2; /* "CAL" */
+			opt_push_beacon();
+		}
 	}
 }
 
 static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 {
 	(void)task_id;
+
+	if (events & EVT_OPT_SCAN) {
+		if (active_mode == BLELINK_OPTICAL && opt_is_scanner && opt_hw_scanning) {
+			opt_raw[opt_scan_col] = decay_optical_probe_col(opt_scan_col, OPT_MAX_ITERS);
+			opt_scan_col++;
+			if (opt_cal_state == OPT_CAL_SWEEPING) {
+				if (opt_scan_col >= OPT_DCOLS) {
+					memcpy(opt_base, opt_raw, sizeof(opt_base));
+					opt_scan_col = 0;
+					opt_cal_state = OPT_CAL_READY;
+					opt_cal_seq++;
+					if (opt_cal_seq == 0)
+						opt_cal_seq = 1;
+					opt_compute_tx_zones();
+					opt_push_beacon();
+				}
+			} else if (opt_cal_state == OPT_CAL_READY) {
+				if (opt_scan_col >= OPT_DCOLS)
+					opt_scan_col = 0;
+				opt_compute_tx_zones();
+				opt_push_beacon();
+			}
+			tmos_start_task(link_taskid, EVT_OPT_SCAN, 1);
+		}
+		return events ^ EVT_OPT_SCAN;
+	}
 
 	if (events & EVT_FRAME_TICK) {
 		if (active_mode != BLELINK_NONE) {
@@ -947,8 +1332,32 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 				if (++ripples[i].age >= 38)
 					ripples[i].active = 0;
 			}
+			if (active_mode == BLELINK_OPTICAL) {
+				if (opt_demote_pending) {
+					opt_demote_pending = 0;
+					opt_step_down_to_display(0);
+				}
+				if (opt_remote_cal_pending) {
+					opt_remote_cal_pending = 0;
+					if (opt_is_scanner)
+						opt_start_calibrate(0);
+				}
+				if (opt_is_scanner && opt_cal_state == OPT_CAL_GRACE) {
+					if (opt_grace_ticks > 0)
+						opt_grace_ticks--;
+					if (opt_grace_ticks == 0) {
+						opt_cal_state = OPT_CAL_SWEEPING;
+						opt_scan_col = 0;
+						decay_optical_enter();
+						opt_hw_scanning = 1;
+						tmos_start_task(link_taskid, EVT_OPT_SCAN, 1);
+						opt_push_beacon();
+					}
+				}
+			}
 			recompute_topology(1);
-			render_and_submit();
+			if (!(active_mode == BLELINK_OPTICAL && opt_hw_scanning))
+				render_and_submit();
 			tmos_start_task(link_taskid, EVT_FRAME_TICK, MS_TO_TMOS(FRAME_PERIOD_MS));
 		}
 		return events ^ EVT_FRAME_TICK;
@@ -956,12 +1365,16 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 
 	if (events & EVT_BEACON_TICK) {
 		if (active_mode != BLELINK_NONE) {
-			ble_link_pkt_t pkt;
-			build_beacon(&pkt);
-			if (active_mode == BLELINK_ARC)
-				ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
-			else
-				ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+			if (active_mode == BLELINK_OPTICAL) {
+				opt_push_beacon();
+			} else {
+				ble_link_pkt_t pkt;
+				build_beacon(&pkt);
+				if (active_mode == BLELINK_ARC)
+					ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
+				else
+					ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+			}
 			tmos_start_task(link_taskid, EVT_BEACON_TICK, MS_TO_TMOS(BEACON_PERIOD_MS));
 		}
 		return events ^ EVT_BEACON_TICK;
@@ -978,7 +1391,7 @@ void ble_link_init(void)
 
 void ble_link_start(uint8_t mode)
 {
-	if (mode != BLELINK_ARC && mode != BLELINK_KOI)
+	if (mode != BLELINK_ARC && mode != BLELINK_KOI && mode != BLELINK_OPTICAL)
 		return;
 
 	ble_link_get_mac(my_mac);
@@ -1006,6 +1419,36 @@ void ble_link_start(uint8_t mode)
 	arc_relax_div = 0;
 	ripple_seq = 0;
 
+	opt_is_scanner = 0;
+	opt_hw_scanning = 0;
+	opt_cal_state = OPT_CAL_NONE;
+	opt_scan_col = 0;
+	opt_grace_ticks = 0;
+	opt_grace_is_cal = 0;
+	opt_role_ver = 0;
+	opt_max_role_ver = 0;
+	opt_cal_seq = 0;
+	opt_req_cal_seq = 0;
+	opt_remote_cal_seen = 0;
+	opt_peer_seen = 0;
+	opt_hud_timer = 0;
+	opt_hud_kind = 0;
+	opt_rx_flags = 0;
+	opt_rx_pos_q2 = 0xFF;
+	opt_rx_peak = 0;
+	opt_tx_pos_q2 = 0xFF;
+	opt_tx_peak = 0;
+	opt_cursor_x_q4 = 0;
+	opt_cursor_vis = 0;
+	opt_scanner_last_ms = 0;
+	opt_demote_pending = 0;
+	opt_remote_cal_pending = 0;
+	memset(opt_base, 0, sizeof(opt_base));
+	memset(opt_raw, 0, sizeof(opt_raw));
+	memset(opt_tx_zones, 0, sizeof(opt_tx_zones));
+	memset(opt_rx_zones, 0, sizeof(opt_rx_zones));
+	memset(opt_disp_q4, 0, sizeof(opt_disp_q4));
+
 	fb_grayscale = 0; /* load first frame directly into fb/fb_bcm */
 	render_and_submit();
 	fb_grayscale = 1;
@@ -1014,12 +1457,18 @@ void ble_link_start(uint8_t mode)
 	btn_onOnePress(KEY2, on_key2);
 	btn_onLongPress(KEY1, mode == BLELINK_KOI ? on_key1_long : NULL);
 
-	ble_link_pkt_t pkt;
-	build_beacon(&pkt);
-	if (mode == BLELINK_ARC)
-		ble_rf_link_start((const uint8_t *)&pkt, sizeof(pkt));
-	else
-		ble_link_radio_start((const uint8_t *)&pkt, sizeof(pkt));
+	if (mode == BLELINK_OPTICAL) {
+		ble_opt_pkt_t opkt;
+		build_opt_beacon(&opkt);
+		ble_rf_link_start((const uint8_t *)&opkt, sizeof(opkt));
+	} else {
+		ble_link_pkt_t pkt;
+		build_beacon(&pkt);
+		if (mode == BLELINK_ARC)
+			ble_rf_link_start((const uint8_t *)&pkt, sizeof(pkt));
+		else
+			ble_link_radio_start((const uint8_t *)&pkt, sizeof(pkt));
+	}
 
 	if (link_taskid != INVALID_TASK_ID) {
 		tmos_start_task(link_taskid, EVT_FRAME_TICK, MS_TO_TMOS(FRAME_PERIOD_MS));
@@ -1033,12 +1482,17 @@ void ble_link_stop(void)
 		return;
 
 	uint8_t was_mode = active_mode;
+	opt_stop_hw_scan();
 	active_mode = BLELINK_NONE;
+	opt_is_scanner = 0;
+	opt_demote_pending = 0;
+	opt_remote_cal_pending = 0;
 	if (link_taskid != INVALID_TASK_ID) {
 		tmos_stop_task(link_taskid, EVT_FRAME_TICK);
 		tmos_stop_task(link_taskid, EVT_BEACON_TICK);
+		tmos_stop_task(link_taskid, EVT_OPT_SCAN);
 	}
-	if (was_mode == BLELINK_ARC)
+	if (was_mode == BLELINK_ARC || was_mode == BLELINK_OPTICAL)
 		ble_rf_link_stop();
 	else
 		ble_link_radio_stop();
@@ -1063,16 +1517,15 @@ void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
 {
 	if (active_mode == BLELINK_NONE)
 		return;
-	if (len < sizeof(ble_link_pkt_t))
-		return;
 	if (mac_cmp(addr, my_mac) == 0)
 		return;
 
-	ble_link_pkt_t pkt;
-	memcpy(&pkt, payload, sizeof(pkt));
-	if (pkt.magic[0] != 'B' || pkt.magic[1] != 'L')
+	uint8_t min_len = (active_mode == BLELINK_OPTICAL)
+		? (uint8_t)sizeof(ble_opt_pkt_t)
+		: (uint8_t)sizeof(ble_link_pkt_t);
+	if (len < min_len)
 		return;
-	if (pkt.mode != active_mode)
+	if (payload[0] != 'B' || payload[1] != 'L' || payload[2] != active_mode)
 		return;
 
 	/* Find existing peer or allocate free slot (or evict oldest) */
@@ -1103,18 +1556,58 @@ void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
 		memcpy(p->addr, addr, 6);
 		p->active = 1;
 		p->rssi_q4 = (int16_t)rssi * 16;
-		p->last_surge_seq = pkt.param0;
-		p->last_ripple_seq = pkt.ripple_seq;
 	} else {
 		/* EMA smoothing: 1/2 old + 1/2 new (fast proximity response) */
 		p->rssi_q4 = (int16_t)(((int32_t)p->rssi_q4 + (int32_t)rssi * 16) / 2);
+	}
+	p->last_seen_ms = sim_ms;
+
+	if (active_mode == BLELINK_OPTICAL) {
+		ble_opt_pkt_t opkt;
+		memcpy(&opkt, payload, sizeof(opkt));
+		recompute_topology(0);
+		if (opkt.role_ver > opt_max_role_ver)
+			opt_max_role_ver = opkt.role_ver;
+		if (opkt.flags & OPT_FLAG_IS_SCANNER) {
+			if (opt_is_scanner &&
+			    (opkt.role_ver > opt_role_ver ||
+			     (opkt.role_ver == opt_role_ver && mac_cmp(addr, my_mac) < 0))) {
+				opt_demote_pending = 1;
+			} else if (!opt_is_scanner) {
+				for (int i = 0; i < 11; i++) {
+					opt_rx_zones[i * 2]     = opkt.zones[i] & 0x0Fu;
+					opt_rx_zones[i * 2 + 1] = (opkt.zones[i] >> 4) & 0x0Fu;
+				}
+				opt_rx_flags = opkt.flags;
+				opt_rx_pos_q2 = opkt.pos_q2;
+				opt_rx_peak = opkt.peak_lvl;
+				opt_scanner_last_ms = sim_ms;
+				opt_peer_seen = 1;
+			}
+		} else {
+			if (is_new) {
+				opt_remote_cal_seen = opkt.cal_seq;
+			} else if (opt_is_scanner &&
+			           opkt.cal_seq != 0 &&
+			           opkt.cal_seq != opt_remote_cal_seen) {
+				opt_remote_cal_seen = opkt.cal_seq;
+				opt_remote_cal_pending = 1;
+			}
+		}
+		return;
+	}
+
+	ble_link_pkt_t pkt;
+	memcpy(&pkt, payload, sizeof(pkt));
+	if (is_new) {
+		p->last_surge_seq = pkt.param0;
+		p->last_ripple_seq = pkt.ripple_seq;
 	}
 	if (active_mode == BLELINK_KOI) {
 		p->want_slot = pkt.slot_hint;
 		p->moved_up = (pkt.flags & FLAG_SLOT_UP) ? 1u : 0u;
 		p->slot_ver = pkt.slot_ver;
 	}
-	p->last_seen_ms = sim_ms;
 
 	recompute_topology(0);
 
@@ -1171,4 +1664,9 @@ void ble_link_arc_range(int8_t *rmin, int8_t *rmax, uint8_t *prox)
 uint8_t ble_link_id_overlay_active(void)
 {
 	return slot_hud_timer > 0 ? 1 : 0;
+}
+
+uint8_t ble_link_opt_is_scanner(void)
+{
+	return (active_mode == BLELINK_OPTICAL && opt_is_scanner) ? 1 : 0;
 }

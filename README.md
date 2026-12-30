@@ -72,7 +72,7 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 - **USB CDC-ACM fixes** and static descriptor buffer (no heap `realloc()` exhaustion).
 - **Hands-free bootloader jump (`G16BOOT!`)**: flash new firmware over USB without holding `KEY2` after the initial install.
 - **Interactive webcam & video-to-badge GUI streamer** (`--webcam` / `--video` via [tools/webcam_gui.py](tools/webcam_gui.py)).
-- **Multi-badge wireless effects (`ARC` on 2 Mbps `RF_PHY` & `KOI POND` on BLE)** in the on-badge `GAMES` menu — standalone on battery with automatic peer discovery, **3-pixel bezel gap compensation** (`1.5 px` per badge edge), **spike-resistant RSSI autoranging** for `ARC` on fixed 2440 MHz `RF_PHY`, **distributed button-driven slot reordering** (Lamport-versioned BLE beacon negotiation), and a **3-second `#id/N` order overlay** whenever a badge joins or moves.
+- **Multi-badge wireless effects (`ARC` on 2 Mbps `RF_PHY`, `KOI POND` on BLE, and experimental `OPTICAL` on 2 Mbps `RF_PHY`)** in the on-badge `GAMES` menu — standalone on battery with automatic peer discovery, **3-pixel bezel gap compensation** (`1.5 px` per badge edge), **spike-resistant RSSI autoranging** for `ARC` on fixed 2440 MHz `RF_PHY`, **distributed button-driven slot reordering** (Lamport-versioned BLE beacon negotiation), a **3-second `#id/N` order overlay** whenever a badge joins or moves, and a rough proof-of-concept **optical reverse-bias scanner/display** (`OPTICAL`, plus the USB `G16D` / [tools/decay_viz.py](tools/decay_viz.py) diagnostic — see caveats below; it isn't all that great).
 - **4-bit grayscale USB charging progress screen** with animated battery bar, shimmer wave, pulsing bolt, and live percentage readout — persists until a button is pressed (or an incoming USB upload/stream takes over).
 - **`BT-PAIRING`-only Bluetooth security lockdown**: connectable BLE advertising is off by default and all GATT writes (`wang` messages and `NG` commands) are rejected outside the `BT-PAIRING` menu entry.
 - **66 rebuilt 4-bit sample GIF animations** in `tools/samples/` (all `44×11`, `120–128` frames, fitting inside Data-Flash).
@@ -81,7 +81,7 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 
 | Ref | Description |
 |---|---|
-| `4bit-grayscale` | Active branch: 4-bit (16-level) grayscale, ~99 Hz split-MSB BCM, `G16BOOT!` flashing, `--webcam`/`--video` GUI, multi-badge `ARC` (2 Mbps `RF_PHY`) / `KOI POND` (BLE) modes, persistent 4-bit charging screen, `BT-PAIRING`-only BLE lockdown, 66 4-bit sample GIFs. |
+| `4bit-grayscale` | Active branch: 4-bit (16-level) grayscale, ~99 Hz split-MSB BCM, `G16BOOT!` flashing, `--webcam`/`--video` GUI, multi-badge `ARC` (2 Mbps `RF_PHY`) / `KOI POND` (BLE) / experimental `OPTICAL` (2 Mbps `RF_PHY`) modes, `G16D` optical diagnostic, persistent 4-bit charging screen, `BT-PAIRING`-only BLE lockdown, 66 4-bit sample GIFs. |
 | `4bit-v1` (tag) | Working 4-bit checkpoint before the ~99 Hz split-MSB BCM and `G16BOOT!` changes. |
 | `b1144c` | Working 2-bit (4-level) grayscale branch (`GM4A`/`GM4F`), based on upstream `fabi160704/badgemagic-firmware`. |
 
@@ -204,17 +204,20 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/samples/generate_all.py
 
 ---
 
-### 5. Multi-Badge Wireless Modes (`GAMES` → `ARC` / `KOI POND`)
+### 5. Multi-Badge Wireless Modes (`GAMES` → `ARC` / `KOI POND` / `OPTICAL`)
 
 Badges run standalone on battery, locking animation clocks strictly to the lowest-MAC leader and compensating for a **3-pixel physical bezel gap** (`1.5 px` per badge edge) between adjacent badges.
 
 - **`ARC` (side-by-side, RSSI-driven over 2 Mbps `RF_PHY`):** uses WCH's proprietary 2.4 GHz `RF_PHY` on a fixed **2440 MHz** channel (`~45–50 pkt/s`, ~1 dB RSSI stability — eliminating BLE 3-channel multipath bounce). Magnetic corona, tendrils, plasma pulses, and synchronized lightning bolts bridge across the horizontal bezel gap and intensify as badges approach. Automatic **RSSI min/max autoranging** starts at `-87..-71 dBm` (calibrated for far `-88..-85`, ~10 cm `-75`, edge-to-edge `-72..-71 dBm`), expands down immediately while slewing upward gently to ignore brief placement spikes, and relaxes inward (~0.95 dB/s) with a `12 dB` minimum span (`-73 dBm` max floor) and `1.5 dB` top headroom so touching edge-to-edge holds steady full thunder.
 - **`KOI POND` (stacked vertically, auto-expands up to 8 badges over BLE):** uses coexisting BLE Peripheral + Central advertising and passive scanning (`0xFFFF` `"BL"` manufacturer-data beacons). Articulated 4-bit koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` rows for 2 badges, `39` for 3, etc.) with tangent-following spines and vertical weaving across the 3-px bezel gap. Whenever a new device joins or positions change, every affected badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. Pressing **KEY1** or **KEY2** reorders the badge up or down in the stack, advertising the claimed `slot_hint`, `slot_ver`, and direction flag so all badges negotiate a conflict-free permutation automatically.
+- **`OPTICAL` (experimental 2-badge optical scanner/display over 2 Mbps `RF_PHY`):** uses the bottom-row `PB19` charlieplexed LEDs as reverse-biased photodiodes illuminated by their flanking `20 mA` neighbor LEDs (purely optical — no capacitive touch or internal pull-down). One badge acts as the **SCANNER** (blanking its display while sweeping 22 bottom-row zones) and streams packed 4-bit zone deltas plus a weighted centroid over 2 Mbps `RF_PHY` to the **DISPLAY** badge, which renders a smoothed 4-bit wave and top-row pointer caret.
+  > **Honest caveat — this isn't all that great:** sensing through the plastic case with ordinary red LEDs as photodiodes gives a **weak, noisy, slow (~2 Hz)** signal restricted to the **bottom edge only**, and it drifts whenever ambient lighting or badge positioning changes, requiring frequent recalibration. Treat it as a quirky hardware experiment rather than a reliable touch sensor. For raw tuning/visualization over USB, use `PYTHONDONTWRITEBYTECODE=1 python3 tools/decay_viz.py --delta`.
 
 | Mode | KEY1 (tap) | KEY2 (tap) | KEY1 (hold) | KEY2 (hold) |
 |---|---|---|---|---|
 | `ARC` | Flip facing edge | Synced plasma surge | — | Back to menu |
 | `KOI POND` | Move **UP** in stack | Move **DOWN** in stack | Drop synced water ripple | Back to menu |
+| `OPTICAL` | Become **SCANNER** (demotes peer to **DISPLAY** via `role_ver`) / toggle back to **DISPLAY** | **Calibrate** baseline (600 ms pull-away grace on scanner; remote calibrate request when pressed on display) | — | Back to menu |
 
 *(Note: because the beacon payload is 15 bytes with `slot_ver`, flash all Koi badges with the same firmware build so they parse each other's beacons.)*
 
@@ -236,7 +239,7 @@ Everything from upstream remains available:
 
 - **BLE & 1-bit USB uploads:** compatible with the [Badge Magic app](https://github.com/fossasia/badgemagic-app), [led-name-badge-ls32](https://github.com/fossasia/led-name-badge-ls32), `tools/badge.py`, and raw `wang` messages over USB HID or CDC (`/dev/ttyACM0`). Sending a legacy `wang` message cleanly switches the display back from 4-bit grayscale to 1-bit mode.
   - **Bluetooth security lockdown:** connectable BLE advertising and all GATT writes (`wang` messages and `NG` commands) are **disabled by default** and accepted **only** while inside the on-badge `BT-PAIRING` menu entry. `BT-PAIRING` stays open until a transfer completes or you exit manually; exiting or finishing a transfer immediately disables advertising and drops any active connection (wired USB uploads remain available anytime).
-- **On-badge menu:** hold **KEY2** (wait for menu; holding past ~2.2 s enters bootloader mode) to access `ANIMATION`, `BT-PAIRING`, `CLOCK MODE` (clock/stopwatch), `GAMES` (`SNAKE`, `FLAPPY`, `PONG`, `ARC`, `KOI POND`), `SECURITY` (BLE PIN), and `OFF`.
+- **On-badge menu:** hold **KEY2** (wait for menu; holding past ~2.2 s enters bootloader mode) to access `ANIMATION`, `BT-PAIRING`, `CLOCK MODE` (clock/stopwatch), `GAMES` (`SNAKE`, `FLAPPY`, `PONG`, `ARC`, `KOI POND`, `OPTICAL`), `SECURITY` (BLE PIN), and `OFF`.
 - **Boot-time charging & version readout:** on boot with `ble_always_on = 0`, the badge shows the legacy battery indicator and abbreviated firmware version tag. Version is also exposed via BLE Device Information (`0x180A`/`0x2A26`) and the USB serial string descriptor.
 
 ---
@@ -251,6 +254,7 @@ All custom grayscale/control commands travel over the USB CDC-ACM bulk OUT endpo
 | Live RAM frame | `G16F` | `4 + 242 = 246` bytes | Sent in ≤64 B chunks; queued out of `USB_IRQHandler`, unpacked in main loop, latched at vsync. No flash writes. |
 | Bootloader jump | `G16BOOT!` | `8` bytes (exact packet, when no `G16A` upload is active) | Schedules `jump_to_bootloader()` in 30 ms, disconnects USB, erases Code-Flash block 0 from RAM, and resets into WCH USB ISP (`4348:55e0`). |
 | Live diagnostics | `G16STAT?` | `8` bytes (exact packet, when no `G16A` upload is active) | Replies with BLE link, power, mode, and `ARC` autoranging telemetry: `BL m=... n=... s=... rssi=... mac=... disc=... adv=... all=... bl=... chg=... usb=... bat=... mode=... cact=... rng=... p=...\n`. |
+| Optical decay scan | `G16D` | `10` bytes (`G16D` + `u8 flags` + `u8 chg_us/10` + `u32 max_val`) | Experimental pure-optical reverse-bias sweep across all 22 bottom-row zones; replies `DEC4` + `u16 count(22)` + `u8 flags` + `u8 chg_us/10` + `22 × u32` readings. Visualized live with `PYTHONDONTWRITEBYTECODE=1 python3 tools/decay_viz.py --delta`. |
 
 ### `G16A` Binary Layout
 
@@ -294,7 +298,7 @@ Other upstream build flags (always run `make clean` when switching flags):
 
 ### Running the Simulator Tests
 
-The repo includes a PC simulator (`simulator/`) with both a badge-heap build and a guarded-heap build (45 tests covering menus, power/off-log, button timing, `G16A`/`G16F` grayscale vsync/deferred-unpack, `G16BOOT!`, multi-badge BLE link modes, and the 4-bit USB charging screen):
+The repo includes a PC simulator (`simulator/`) with both a badge-heap build and a guarded-heap build (46 tests covering menus, power/off-log, button timing, `G16A`/`G16F` grayscale vsync/deferred-unpack, `G16BOOT!`, multi-badge BLE link modes, experimental `OPTICAL` `RF_PHY` role handoff/calibration/localization, and the 4-bit USB charging screen):
 
 ```bash
 make -C simulator test

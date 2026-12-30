@@ -16,6 +16,7 @@
 #include "flappy.h"
 #include "pong.h"
 #include "blelink.h"
+#include "decaydiag.h"
 
 #include "power.h"
 #include "charging.h"
@@ -112,6 +113,10 @@ volatile uint8_t fb_grayscale = 0;
 volatile uint8_t gs_vsync_pending = 0;
 static volatile uint8_t gs_live_mode = 0;
 static volatile int8_t gs_notify_status = 0;
+static volatile uint8_t gs_decay_pending = 0;
+static volatile uint8_t gs_decay_flags = 0;
+static volatile uint8_t gs_decay_on10 = 0;
+static volatile uint32_t gs_decay_max = 0;
 volatile int mode, is_play_sequentially = 1;
 static int clock_active = 0;
 
@@ -283,6 +288,7 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		}
 
 		charging_poll_tick();
+		decay_diag_tick_200ms();
 		return events ^ SCAN_BOOTLD_BTN;
 	}
 
@@ -391,6 +397,11 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	}
 
 	if (events & GS_STAT) {
+		if (gs_decay_pending) {
+			gs_decay_pending = 0;
+			decay_diag_run(gs_decay_flags, gs_decay_on10, gs_decay_max);
+			return events ^ GS_STAT;
+		}
 		uint32_t all_rx = 0, bl_rx = 0;
 		uint8_t disc_rc = 0xFF, adv_rc = 0xFF, prox = 0;
 		int8_t rmin = 0, rmax = 0;
@@ -912,14 +923,14 @@ static void enter_clock_submenu()
     disp_clock_submenu();
 }
 
-// Games submenu: 0 = Snake, 1 = Flappy, 2 = Pong, 3 = Arc, 4 = Koi Pond
-#define GAMES_COUNT 5
+// Games submenu: 0 = Snake, 1 = Flappy, 2 = Pong, 3 = Arc, 4 = Koi Pond, 5 = Optical
+#define GAMES_COUNT 6
 static int games_submenu_sel = 0;
 
 static void disp_games_submenu(void)
 {
     memset(fb, 0, sizeof(fb));
-    static const char *labels[] = { "SNAKE", "FLAPPY", "PONG", "ARC", "KOI POND" };
+    static const char *labels[] = { "SNAKE", "FLAPPY", "PONG", "ARC", "KOI POND", "OPTICAL" };
 
     int page  = games_submenu_sel / 2;
     int item0 = page * 2;
@@ -967,6 +978,9 @@ static void games_submenu_select(void)
             break;
         case 4:
             ble_link_start(BLELINK_KOI);
+            break;
+        case 5:
+            ble_link_start(BLELINK_OPTICAL);
             break;
     }
 }
@@ -1236,6 +1250,16 @@ void gs_request_stat(void)
 		tmos_set_event(common_taskid, GS_STAT);
 }
 
+void gs_request_decay(uint8_t flags, uint8_t on_us_div10, uint32_t max_iters)
+{
+	gs_decay_flags = flags;
+	gs_decay_on10 = on_us_div10;
+	gs_decay_max = max_iters;
+	gs_decay_pending = 1;
+	if (common_taskid != INVALID_TASK_ID)
+		tmos_set_event(common_taskid, GS_STAT);
+}
+
 uint8_t ble_rx_allowed(void)
 {
 	return mode == DOWNLOAD ? 1 : 0;
@@ -1307,6 +1331,7 @@ int main()
 #endif
 
 	power_init();
+	decay_diag_init();
 	btn_onKey1Found(key1_found);
 	disp_charging();
 	xbm_t spl = {

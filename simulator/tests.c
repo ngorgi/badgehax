@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "sim.h"
+#include "decaydiag.h"
 
 /* Entries of the menu */
 enum { ENTRY_ANIMATION, ENTRY_PAIRING, ENTRY_CLOCK, ENTRY_GAMES, ENTRY_SECURITY, ENTRY_OFF };
@@ -1318,6 +1319,93 @@ static void ble_link_modes(void)
 			"leaving KOI POND stops BLE link radio and restores 1-bit mode");
 }
 
+static void ble_link_optical(void)
+{
+	const uint8_t peer_mac[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x30 };
+	ble_opt_pkt_t adv;
+
+	decay_sim_reset();
+	start_with_message();
+
+	// 1. Enter Games -> OPTICAL (index 5)
+	open_entry(ENTRY_GAMES);
+	for (int i = 0; i < 5; i++)
+		press(&key2, TAP);
+	press(&key2, HOLD);
+	check(mode == GAME && ble_link_active() == BLELINK_OPTICAL && fb_grayscale == 1 &&
+	      seen.ble_rf_active && !seen.ble_link_active && !ble_link_opt_is_scanner(),
+			"OPTICAL starts in 4-bit DISPLAY mode on proprietary RF_PHY");
+
+	// 2. KEY1 tap claims SCANNER role, runs grace + calibration sweep, then detects deflection
+	press(&key1, TAP);
+	check(ble_link_opt_is_scanner() == 1, "KEY1 tap switches badge to SCANNER role");
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check(adv.mode == BLELINK_OPTICAL && (adv.flags & OPT_FLAG_IS_SCANNER) &&
+	      (adv.flags & OPT_FLAG_CAL_ACTIVE) && adv.role_ver > 0,
+			"SCANNER advertises IS_SCANNER, CAL_ACTIVE, and role_ver>0");
+
+	// Wait for ~600 ms grace + 22-column baseline sweep
+	run(850);
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check(!(adv.flags & OPT_FLAG_CAL_ACTIVE) && !(adv.flags & OPT_FLAG_VALID_POS),
+			"baseline calibration completes with no active deflection");
+
+	// Simulate finger/object deflecting dcol 10 and 11 (240000 vs 160000 baseline)
+	decay_sim_set_col(10, 240000u);
+	decay_sim_set_col(11, 240000u);
+	run(120);
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check((adv.flags & OPT_FLAG_VALID_POS) && adv.pos_q2 >= 86 && adv.pos_q2 <= 90 &&
+	      (adv.zones[5] & 0x0F) > 0 && ((adv.zones[5] >> 4) & 0x0F) > 0 && adv.peak_lvl > 0,
+			"SCANNER localizes deflection at dcol 10/11 (pos_q2~88) and packs zones");
+
+	// 3. KEY2 tap on SCANNER recalibrates against current readings and re-zeros deltas
+	press(&key2, TAP);
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check((adv.flags & OPT_FLAG_CAL_ACTIVE) != 0,
+			"KEY2 tap on SCANNER enters recalibration");
+	run(850);
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check(!(adv.flags & OPT_FLAG_CAL_ACTIVE) && !(adv.flags & OPT_FLAG_VALID_POS) &&
+	      adv.zones[5] == 0,
+			"recalibration re-zeros optical zones cleanly");
+
+	// 4. Higher-version peer scanner demotes self back to DISPLAY
+	uint16_t my_ver = adv.role_ver;
+	ble_opt_pkt_t peer;
+	memset(&peer, 0, sizeof(peer));
+	peer.magic[0] = 'B';
+	peer.magic[1] = 'L';
+	peer.mode = BLELINK_OPTICAL;
+	peer.flags = OPT_FLAG_IS_SCANNER | OPT_FLAG_VALID_POS;
+	peer.role_ver = (uint16_t)(my_ver + 2);
+	peer.pos_q2 = 88;
+	peer.peak_lvl = 255;
+	peer.zones[5] = 0xFF;
+	ble_link_on_rx(peer_mac, -65, (const uint8_t *)&peer, sizeof(peer));
+	run(80);
+	check(!ble_link_opt_is_scanner(),
+			"higher-version peer scanner demotes self to DISPLAY");
+
+	// 5. DISPLAY renders incoming optical wave and KEY2 requests remote calibration
+	ble_link_on_rx(peer_mac, -65, (const uint8_t *)&peer, sizeof(peer));
+	run(120);
+	check(gs_energy() > 0, "DISPLAY renders active 4-bit grayscale optical wave");
+
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	uint8_t prev_cal = adv.cal_seq;
+	press(&key2, TAP);
+	memcpy(&adv, seen.ble_link_adv, sizeof(adv));
+	check(!(adv.flags & OPT_FLAG_IS_SCANNER) && adv.cal_seq != prev_cal,
+			"KEY2 tap in DISPLAY increments cal_seq to request remote calibration");
+
+	// 6. Leaving OPTICAL stops RF_PHY and restores 1-bit mode
+	press(&key2, HOLD);
+	check(mode == MENU && !seen.ble_rf_active && !seen.ble_link_active &&
+	      ble_link_active() == BLELINK_NONE && fb_grayscale == 0,
+			"leaving OPTICAL stops RF_PHY radio and restores 1-bit mode");
+}
+
 static void charging_screen(void)
 {
 	start_with_message();
@@ -1427,6 +1515,7 @@ const struct test tests[] = {
 	{ "grayscale_anim", grayscale_anim, grayscale_anim_after_restart },
 	{ "grayscale_vsync_and_live", grayscale_vsync_and_live },
 	{ "ble_link", ble_link_modes },
+	{ "ble_link_optical", ble_link_optical },
 	{ "charging_screen", charging_screen },
 	{ "without_key1", without_key1 },
 	{ 0 },

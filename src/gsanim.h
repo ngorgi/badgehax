@@ -11,6 +11,8 @@
 #define GS_BOOT_MAGIC_LEN   (8)
 #define GS_STAT_MAGIC       "G16STAT?"
 #define GS_STAT_MAGIC_LEN   (8)
+#define GS_DECAY_MAGIC      "G16D"
+#define GS_DECAY_REQ_LEN    (10)
 #define GS_ANIM_VERSION     (1)
 #define GS_BCM_PLANES       (6)                           /* 6-bit linear BCM (0..63) */
 #define GS_FRAME_BYTES      (LED_COLS * LED_ROWS * 4 / 8) /* 242 bytes, 4bpp packed */
@@ -63,6 +65,8 @@ void gs_commit_packed_frame(const uint8_t *px);
 void gs_request_bootloader(void);
 /* Implemented in main.c: sends BLE link diagnostic line over USB CDC. */
 void gs_request_stat(void);
+/* Implemented in main.c: triggers digital LED decay diagnostic scan over USB CDC. */
+void gs_request_decay(uint8_t flags, uint8_t on_us_div10, uint32_t max_iters);
 
 /* Playback from Data-Flash. */
 int gs_anim_load(void);

@@ -295,3 +295,24 @@ void led_write2row_raw(int row, int which_half, uint32_t val)
 
 	led_apply_bank_states(out_A, dir_A, out_B, dir_B);
 }
+
+void led_get_pin(int idx, uint8_t *is_bank_b, uint32_t *pin_mask)
+{
+	if (idx < 0 || idx >= LED_PINCOUNT) {
+		if (is_bank_b) *is_bank_b = 0;
+		if (pin_mask) *pin_mask = 0;
+		return;
+	}
+	if (is_bank_b)
+		*is_bank_b = (led_pins[idx].bank == &g_PinBanks.B) ? 1 : 0;
+	if (pin_mask)
+		*pin_mask = led_pins[idx].pin_mask;
+}
+
+void led_get_bank_masks(uint32_t *mask_a, uint32_t *mask_b)
+{
+	if (mask_a)
+		*mask_a = g_PinBanks.A.bankpins_mask;
+	if (mask_b)
+		*mask_b = g_PinBanks.B.bankpins_mask;
+}
