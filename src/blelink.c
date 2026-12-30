@@ -7,6 +7,7 @@
 #include "blelink.h"
 #include "ble/setup.h"
 #include "button.h"
+#include "font.h"
 #include "gsanim.h"
 #include "leddrv.h"
 
@@ -19,7 +20,7 @@
 #define MS_TO_TMOS(ms)   ((uint32_t)(ms) * 1000u / 625u)
 
 #define MAX_RIPPLES      (3)
-#define SLOT_HUD_FRAMES  (32)   /* ~1 s subtle slot indicator after change */
+#define SLOT_ID_FRAMES   (91)   /* ~3.0 s numerical ID overlay on join / slot change */
 
 #define BEZEL_GAP_PX     (3)                       /* 1.5 px bezel per badge edge */
 #define SLOT_STRIDE_Y    (LED_ROWS + BEZEL_GAP_PX) /* 14 rows per stacked badge */
@@ -267,8 +268,6 @@ static void recompute_topology(void)
 
 	if (total_units != last_total_units) {
 		last_total_units = total_units;
-		if (active_mode == BLELINK_KOI)
-			slot_hud_timer = SLOT_HUD_FRAMES;
 	}
 
 	if (count > 1) {
@@ -477,6 +476,24 @@ static void koi_pos_q4(int k, int tick, int tank_h_q4, int *ox, int *oy)
 	*oy = y_mid_q4 + (isin1024(ay) * y_amp_q4) / 2032;
 }
 
+static void draw_char_5x7(uint8_t buf[LED_ROWS][LED_COLS], char c, int col, int row, int bright)
+{
+	if (c < ' ' || c > '~')
+		c = ' ';
+	const uint8_t *glyph = font5x7[c - ' '];
+	for (int i = 0; i < 6; i++) {
+		uint8_t bits = glyph[i];
+		for (int y = 0; y < 7; y++) {
+			if (bits & (1u << y)) {
+				int px = col + i;
+				int py = row + y;
+				if (px >= 0 && px < LED_COLS && py >= 0 && py < LED_ROWS)
+					buf[py][px] = (uint8_t)bright;
+			}
+		}
+	}
+}
+
 static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 {
 	memset(buf, 0, LED_ROWS * LED_COLS);
@@ -636,13 +653,35 @@ static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 		}
 	}
 
-	/* Brief subtle slot-order dot bar on column 0 when peer count/slot changes */
+	/* 3-second centered numerical ID overlay ("#1/2") when a new device joins or slot changes */
 	if (slot_hud_timer > 0) {
 		slot_hud_timer--;
-		int shown = n_units < LED_ROWS ? n_units : LED_ROWS;
-		for (int i = 0; i < shown; i++) {
-			buf[i][0] = (uint8_t)(i == slot ? 15 : 3);
+		int id = slot + 1;
+		int tot = n_units;
+		if (id < 1) id = 1;
+		if (id > 9) id = 9;
+		if (tot < 1) tot = 1;
+		if (tot > 9) tot = 9;
+		char text[5];
+		text[0] = '#';
+		text[1] = (char)('0' + id);
+		text[2] = '/';
+		text[3] = (char)('0' + tot);
+		text[4] = '\0';
+
+		int bright = slot_hud_timer < 12 ? (slot_hud_timer * 15 + 11) / 12 : 15;
+		int border_b = (bright * 4) / 15;
+
+		for (int y = 1; y <= 9; y++) {
+			for (int x = 8; x <= 35; x++) {
+				if (y == 1 || y == 9 || x == 8 || x == 35)
+					buf[y][x] = (uint8_t)border_b;
+				else
+					buf[y][x] = 0;
+			}
 		}
+		for (int i = 0; i < 4; i++)
+			draw_char_5x7(buf, text[i], 10 + i * 6, 2, bright);
 	}
 }
 
@@ -692,7 +731,7 @@ static void on_key2(void)
 	} else if (active_mode == BLELINK_KOI) {
 		if (total_units > 1) {
 			slot_offset = (uint8_t)((slot_offset + 1) % total_units);
-			slot_hud_timer = SLOT_HUD_FRAMES;
+			slot_hud_timer = SLOT_ID_FRAMES;
 		}
 	}
 }
@@ -756,7 +795,7 @@ void ble_link_start(uint8_t mode)
 	last_total_units = 1;
 	base_slot = 0;
 	slot_offset = 0;
-	slot_hud_timer = (mode == BLELINK_KOI) ? SLOT_HUD_FRAMES : 0;
+	slot_hud_timer = 0;
 	arc_flip = 0;
 	surge_timer = 0;
 	arc_prox = 0;
@@ -870,6 +909,9 @@ void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
 	}
 
 	/* Handle synced events */
+	if (active_mode == BLELINK_KOI && is_new) {
+		slot_hud_timer = SLOT_ID_FRAMES;
+	}
 	if (active_mode == BLELINK_ARC && !is_new) {
 		if ((pkt.flags & 1u) && pkt.param0 != p->last_surge_seq) {
 			p->last_surge_seq = pkt.param0;
@@ -896,4 +938,9 @@ uint8_t ble_link_my_slot(void)
 int8_t ble_link_rssi_dbm(void)
 {
 	return strongest_rssi;
+}
+
+uint8_t ble_link_id_overlay_active(void)
+{
+	return slot_hud_timer > 0 ? 1 : 0;
 }

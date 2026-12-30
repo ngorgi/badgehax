@@ -2,7 +2,6 @@
 #include <string.h>
 
 #include "CH58x_common.h"
-#include "CH58xBLE_LIB.h"
 
 #include "charging.h"
 #include "font3x5.h"
@@ -11,13 +10,6 @@
 #include "power.h"
 #include "usb/usb.h"
 
-#define EVT_CHARGE_POLL   (1 << 0)
-#define EVT_CHARGE_ANIM   (1 << 1)
-
-#define POLL_PERIOD_MS    (200)
-#define ANIM_PERIOD_MS    (80)
-#define MS_TO_TMOS(ms)    ((uint32_t)(ms) * 1000u / 625u)
-
 #define PLUG_DEBOUNCE     (2)   /* 2 * 200 ms = 400 ms */
 #define UNPLUG_DEBOUNCE   (4)   /* 4 * 200 ms = 800 ms */
 #define SAMPLE_DIV_MAX    (12)  /* ~1 s between ADC samples while animating */
@@ -25,9 +17,7 @@
 /* From main.c */
 extern volatile uint8_t fb_grayscale;
 
-static tmosTaskID charging_taskid = INVALID_TASK_ID;
 static void (*on_enter_cb)(void);
-static void (*on_exit_cb)(void);
 
 static uint8_t  active;
 static uint8_t  dismissed;
@@ -101,7 +91,7 @@ static void render_charging(void)
 	int chg_pin = charging_status();
 	int usb_on = usb_is_connected();
 	int pct = cached_pct;
-	int is_full = (!chg_pin && usb_on && pct >= 95);
+	int is_full = (!chg_pin && pct >= 98) || (!chg_pin && usb_on && pct >= 95);
 	int disp_pct = is_full ? 100 : pct;
 
 	/* Smooth triangle wave 0..7 for gentle pulsing */
@@ -218,55 +208,48 @@ static void render_charging(void)
 	gs_commit_packed_frame(px);
 }
 
-static uint16_t charging_task(tmosTaskID task_id, uint16_t events)
+void charging_poll_tick(void)
 {
-	(void)task_id;
+	if (!on_enter_cb)
+		return;
 
-	if (events & EVT_CHARGE_POLL) {
-		uint8_t plugged = is_usb_plugged();
-		if (plugged != was_plugged) {
-			debounce_cnt++;
-			uint8_t thresh = plugged ? PLUG_DEBOUNCE : UNPLUG_DEBOUNCE;
-			if (debounce_cnt >= thresh) {
-				debounce_cnt = 0;
-				was_plugged = plugged;
-				if (plugged) {
-					if (!dismissed && !active && on_enter_cb)
-						on_enter_cb();
-				} else {
-					dismissed = 0;
-					if (active && on_exit_cb)
-						on_exit_cb();
-				}
-			}
-		} else {
+	uint8_t plugged = is_usb_plugged();
+	if (plugged != was_plugged) {
+		debounce_cnt++;
+		uint8_t thresh = plugged ? PLUG_DEBOUNCE : UNPLUG_DEBOUNCE;
+		if (debounce_cnt >= thresh) {
 			debounce_cnt = 0;
-		}
-		return events ^ EVT_CHARGE_POLL;
-	}
-
-	if (events & EVT_CHARGE_ANIM) {
-		if (active) {
-			anim_tick++;
-			if (++sample_div >= SAMPLE_DIV_MAX) {
-				sample_div = 0;
-				int raw = batt_raw();
-				ema_raw = (ema_raw * 3 + raw) / 4;
-				cached_pct = compute_pct_from_ema();
+			was_plugged = plugged;
+			if (plugged) {
+				if (!dismissed && !active)
+					on_enter_cb();
+			} else {
+				dismissed = 0;
 			}
-			render_charging();
-			tmos_start_task(charging_taskid, EVT_CHARGE_ANIM, MS_TO_TMOS(ANIM_PERIOD_MS));
 		}
-		return events ^ EVT_CHARGE_ANIM;
+	} else {
+		debounce_cnt = 0;
 	}
-
-	return 0;
 }
 
-void charging_init(void (*on_enter)(void), void (*on_exit)(void))
+void charging_anim_tick(void)
+{
+	if (!active)
+		return;
+
+	anim_tick++;
+	if (++sample_div >= SAMPLE_DIV_MAX) {
+		sample_div = 0;
+		int raw = batt_raw();
+		ema_raw = (ema_raw * 3 + raw) / 4;
+		cached_pct = compute_pct_from_ema();
+	}
+	render_charging();
+}
+
+void charging_init(void (*on_enter)(void))
 {
 	on_enter_cb = on_enter;
-	on_exit_cb = on_exit;
 	active = 0;
 	dismissed = 0;
 	was_plugged = 0;
@@ -275,10 +258,6 @@ void charging_init(void (*on_enter)(void), void (*on_exit)(void))
 	anim_tick = 0;
 	ema_raw = 0;
 	cached_pct = 0;
-
-	if (charging_taskid == INVALID_TASK_ID)
-		charging_taskid = TMOS_ProcessEventRegister(charging_task);
-	tmos_start_reload_task(charging_taskid, EVT_CHARGE_POLL, MS_TO_TMOS(POLL_PERIOD_MS));
 }
 
 void charging_start(void)
@@ -292,9 +271,6 @@ void charging_start(void)
 	fb_grayscale = 0; /* load first frame directly into fb/fb_bcm */
 	render_charging();
 	fb_grayscale = 1;
-
-	if (charging_taskid != INVALID_TASK_ID)
-		tmos_start_task(charging_taskid, EVT_CHARGE_ANIM, MS_TO_TMOS(ANIM_PERIOD_MS));
 }
 
 void charging_stop(void)
@@ -302,8 +278,6 @@ void charging_stop(void)
 	if (!active)
 		return;
 	active = 0;
-	if (charging_taskid != INVALID_TASK_ID)
-		tmos_stop_task(charging_taskid, EVT_CHARGE_ANIM);
 	fb_grayscale = 0;
 }
 

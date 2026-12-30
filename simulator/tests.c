@@ -1166,15 +1166,31 @@ static void ble_link_modes(void)
 			"KOI POND starts in 4-bit grayscale with BLE link radio active");
 	check(ble_link_unit_count() == 1 && ble_link_my_slot() == 0,
 			"KOI POND starts solo (11x44)");
+	check(!ble_link_id_overlay_active(),
+			"KOI POND does not show ID overlay when starting solo");
 
 	// Auto-discover 1 peer -> 2-badge tank (25 rows incl. 3-px bezel) sorted by MAC
 	make_link_pkt(&pkt, BLELINK_KOI, 20);
 	ble_link_on_rx(mac_lo, -55, (const uint8_t *)&pkt, sizeof(pkt));
 	check(ble_link_unit_count() == 2 && ble_link_my_slot() == 1,
 			"1 lower-MAC peer forms 2-badge pond with self in slot 1");
+	check(ble_link_id_overlay_active(),
+			"new peer join triggers 3-second numerical ID overlay");
 
-	// Verify koi render active 4-bit pixels across both slot 1 and slot 0 (with 3-px bezel)
+	// Keep mac_lo alive ~1.5 s: overlay must still be visible
 	int slot1_energy = 0;
+	for (int i = 0; i < 45; i++) {
+		pkt.sim_tick++;
+		ble_link_on_rx(mac_lo, -55, (const uint8_t *)&pkt, sizeof(pkt));
+		run(35);
+		int e = gs_energy();
+		if (e > slot1_energy)
+			slot1_energy = e;
+	}
+	check(ble_link_id_overlay_active(),
+			"ID overlay remains active at ~1.5 s after join");
+
+	// Advance another ~2.0 s: overlay must expire cleanly after ~3 s
 	for (int i = 0; i < 60; i++) {
 		pkt.sim_tick++;
 		ble_link_on_rx(mac_lo, -55, (const uint8_t *)&pkt, sizeof(pkt));
@@ -1183,8 +1199,13 @@ static void ble_link_modes(void)
 		if (e > slot1_energy)
 			slot1_energy = e;
 	}
+	check(!ble_link_id_overlay_active(),
+			"ID overlay clears after 3 seconds");
+
 	press(&key2, TAP);
 	check(ble_link_my_slot() == 0, "KEY2 tap switches 2-badge pond to slot 0");
+	check(ble_link_id_overlay_active(),
+			"KEY2 tap shows updated numerical ID overlay");
 	int slot0_energy = 0;
 	for (int i = 0; i < 60; i++) {
 		pkt.sim_tick++;
@@ -1199,18 +1220,24 @@ static void ble_link_modes(void)
 	press(&key2, TAP); // restore offset so self is back in slot 1 before expanding
 
 	ble_link_on_rx(mac_hi1, -60, (const uint8_t *)&pkt, sizeof(pkt));
+	check(ble_link_id_overlay_active(),
+			"second peer join triggers 3-second ID overlay");
 	ble_link_on_rx(mac_hi2, -62, (const uint8_t *)&pkt, sizeof(pkt));
 	check(ble_link_unit_count() == 4 && ble_link_my_slot() == 1,
 			"3 peers auto-expand pond to 4 units sorted by MAC");
+	check(ble_link_id_overlay_active(),
+			"third peer join keeps 3-second ID overlay active");
 
 	// KEY2 tap cycles slot offset cleanly
 	press(&key2, TAP);
 	check(ble_link_my_slot() == 2, "KEY2 tap cycles physical stack slot");
 
-	// Peers expire after >2.5 s silence back to solo
-	run(3000);
+	// Peers expire after >2.5 s silence back to solo (does not re-trigger ID overlay)
+	run(3200);
 	check(ble_link_unit_count() == 1 && ble_link_my_slot() == 0,
 			"silent peers expire back to solo 11x44 pond");
+	check(!ble_link_id_overlay_active(),
+			"peer timeout does not re-trigger ID overlay");
 
 	press(&key2, HOLD);
 	check(mode == MENU && !seen.ble_link_active && fb_grayscale == 0,
@@ -1227,11 +1254,17 @@ static void charging_screen(void)
 	check(mode == CHARGING && fb_grayscale == 1 && charging_is_active() && gs_energy() > 0,
 			"charging screen activates when CHARGE_STT goes active");
 
-	// 2. Unplug -> returns cleanly to normal 1-bit message
+	// 2. Unplug while active -> charging screen persists until a button is pressed
 	board.charging = false;
-	run(1600);
+	run(2000);
+	check(mode == CHARGING && charging_is_active(),
+			"charging screen persists after unplug until a button is pressed");
+
+	// Short-press KEY1 dismisses charging screen and restores normal 1-bit message
+	press(&key1, TAP);
+	run(1000);
 	check(mode == NORMAL && fb_grayscale == 0 && !charging_is_active() && shows(1),
-			"unplugging exits charging screen and restores message");
+			"button press dismisses charging screen and restores message");
 
 	// 3. USB enumeration active (even without CHARGE_STT) -> enters charging screen
 	board.usb_connected = true;
@@ -1239,13 +1272,13 @@ static void charging_screen(void)
 	check(mode == CHARGING && fb_grayscale == 1 && charging_is_active(),
 			"charging screen activates when USB is connected");
 
-	// 4. Short-press KEY1 dismisses charging screen and stays dismissed while plugged in
-	press(&key1, TAP);
+	// Short-press KEY2 dismisses charging screen and stays dismissed while still plugged in
+	press(&key2, TAP);
 	run(1200);
 	check(mode == NORMAL && !charging_is_active() && shows(1),
 			"button press dismisses charging screen while still plugged in");
 
-	// 5. Unplug then replug clears dismissed state and shows charging screen again
+	// 4. Unplug then replug clears dismissed state and shows charging screen again
 	board.usb_connected = false;
 	run(1000);
 	board.charging = true;

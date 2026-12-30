@@ -3,7 +3,9 @@
 
 #include <stdint.h>
 
-void charging_init(void (*on_enter)(void), void (*on_exit)(void));
+void charging_init(void (*on_enter)(void));
+void charging_poll_tick(void);
+void charging_anim_tick(void);
 void charging_start(void);
 void charging_stop(void);
 void charging_dismiss(void);

@@ -282,6 +282,7 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 			gs_stall_ticks = 0;
 		}
 
+		charging_poll_tick();
 		return events ^ SCAN_BOOTLD_BTN;
 	}
 
@@ -332,7 +333,10 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	}
 
 	if (events & GS_NEXT_STEP) {
-		if (gs_rx_is_active()) {
+		if (mode == CHARGING && charging_is_active()) {
+			charging_anim_tick();
+			tmos_start_task(common_taskid, GS_NEXT_STEP, 80000 / 625);
+		} else if (gs_rx_is_active()) {
 			tmos_start_task(common_taskid, GS_NEXT_STEP, 50000 / 625);
 		} else if (gs_anim_active()) {
 			uint16_t delay = gs_anim_step();
@@ -394,13 +398,13 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		ble_link_get_mac(mac);
 		ble_link_radio_stats(&all_rx, &bl_rx, &disc_rc, &adv_rc);
 		int n = snprintf(buf, sizeof(buf),
-			"BL m=%u n=%u s=%u rssi=%d mac=%02x%02x%02x%02x%02x%02x disc=%u adv=%u all=%lu bl=%lu chg=%u usb=%u bat=%d\n",
+			"BL m=%u n=%u s=%u rssi=%d mac=%02x%02x%02x%02x%02x%02x disc=%u adv=%u all=%lu bl=%lu chg=%u usb=%u bat=%d mode=%d cact=%u\n",
 			ble_link_active(), ble_link_unit_count(), ble_link_my_slot(),
 			(int)ble_link_rssi_dbm(),
 			mac[5], mac[4], mac[3], mac[2], mac[1], mac[0],
 			disc_rc, adv_rc, (unsigned long)all_rx, (unsigned long)bl_rx,
 			(unsigned)charging_status(), (unsigned)usb_is_connected(),
-			batt_raw2percent(batt_raw()));
+			batt_raw2percent(batt_raw()), mode, (unsigned)charging_is_active());
 		if (n > 0)
 			cdc_tx_poll((uint8_t *)buf, n, 50);
 		return events ^ GS_STAT;
@@ -1118,14 +1122,7 @@ static void enter_charging_mode(void)
 	btn_onLongPress(KEY1, NULL);
 	btn_onLongPress(KEY2, charging_dismiss_to_menu);
 	charging_start();
-}
-
-static void exit_charging_mode(void)
-{
-	if (mode == CHARGING) {
-		stop_all_animation();
-		enter_animation_mode();
-	}
+	tmos_start_task(common_taskid, GS_NEXT_STEP, 80000 / 625);
 }
 
 static void key1_found(uint8_t pin, uint8_t high)
@@ -1329,7 +1326,7 @@ int main()
 		mode = MENU;
 		disp_menu();
 	}
-	charging_init(enter_charging_mode, exit_charging_mode);
+	charging_init(enter_charging_mode);
 	while (1) {
 		TMOS_SystemProcess();
 		watchdog_feed();
