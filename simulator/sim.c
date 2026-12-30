@@ -154,6 +154,19 @@ int send(const struct message *m)
 	return 0;
 }
 
+int send_usb(const struct message *m)
+{
+	for (int at = 0; at < m->len; at += 64) {
+		uint8_t packet[64] = { 0 };
+		int left = m->len - at;
+		memcpy(packet, m->data + at, left < (int)sizeof(packet) ? left : (int)sizeof(packet));
+		int error = legacy_usb_rx(packet, sizeof(packet));
+		if (error)
+			return error;
+	}
+	return 0;
+}
+
 int command(const char *hex)
 {
 	uint8_t bytes[128];

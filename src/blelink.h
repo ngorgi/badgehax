@@ -35,6 +35,7 @@ void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
 uint8_t ble_link_unit_count(void);
 uint8_t ble_link_my_slot(void);
 int8_t  ble_link_rssi_dbm(void);
+void    ble_link_arc_range(int8_t *rmin, int8_t *rmax, uint8_t *prox);
 uint8_t ble_link_id_overlay_active(void);
 
 #endif /* __BLELINK_H__ */

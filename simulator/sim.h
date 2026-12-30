@@ -55,6 +55,7 @@ void message_start(struct message *m);
 void message_add(struct message *m, int animation, const uint16_t *columns, int count);
 struct message *still(int picture); // stays where it is
 int send(const struct message *m);  // over Bluetooth, returns the first error
+int send_usb(const struct message *m); // over wired USB, returns the first error
 
 /* Commands of the next generation profile, as hex bytes. Returns the answer. */
 int command(const char *hex);

@@ -323,10 +323,10 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	}
 
 	if (events & BLE_OFF_DONE) {
+		ble_disable_advertise();
 		if (badge_cfg.ble_always_on) {
 			enter_animation_mode();
 		} else {
-			ble_disable_advertise();
 			return_to_menu();
 		}
 		return events ^ BLE_OFF_DONE;
@@ -347,6 +347,7 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	}
 
 	if (events & GS_LIVE_ENTER) {
+		ble_disable_advertise();
 		charging_dismiss();
 		menu_idle_stop();
 		games_stop();
@@ -391,20 +392,23 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 
 	if (events & GS_STAT) {
 		uint32_t all_rx = 0, bl_rx = 0;
-		uint8_t disc_rc = 0xFF, adv_rc = 0xFF;
+		uint8_t disc_rc = 0xFF, adv_rc = 0xFF, prox = 0;
+		int8_t rmin = 0, rmax = 0;
 		uint8_t mac[6];
-		char buf[128];
+		char buf[160];
 
 		ble_link_get_mac(mac);
 		ble_link_radio_stats(&all_rx, &bl_rx, &disc_rc, &adv_rc);
+		ble_link_arc_range(&rmin, &rmax, &prox);
 		int n = snprintf(buf, sizeof(buf),
-			"BL m=%u n=%u s=%u rssi=%d mac=%02x%02x%02x%02x%02x%02x disc=%u adv=%u all=%lu bl=%lu chg=%u usb=%u bat=%d mode=%d cact=%u\n",
+			"BL m=%u n=%u s=%u rssi=%d mac=%02x%02x%02x%02x%02x%02x disc=%u adv=%u all=%lu bl=%lu chg=%u usb=%u bat=%d mode=%d cact=%u rng=%d..%d p=%u\n",
 			ble_link_active(), ble_link_unit_count(), ble_link_my_slot(),
 			(int)ble_link_rssi_dbm(),
 			mac[5], mac[4], mac[3], mac[2], mac[1], mac[0],
 			disc_rc, adv_rc, (unsigned long)all_rx, (unsigned long)bl_rx,
 			(unsigned)charging_status(), (unsigned)usb_is_connected(),
-			batt_raw2percent(batt_raw()), mode, (unsigned)charging_is_active());
+			batt_raw2percent(batt_raw()), mode, (unsigned)charging_is_active(),
+			(int)rmin, (int)rmax, (unsigned)prox);
 		if (n > 0)
 			cdc_tx_poll((uint8_t *)buf, n, 50);
 		return events ^ GS_STAT;
@@ -420,10 +424,7 @@ void ble_setup()
 
 	peripheral_init();
 	ble_link_radio_init(ble_link_on_rx);
-
-	if (! badge_cfg.ble_always_on) {
-		ble_disable_advertise();
-	}
+	ble_disable_advertise();
 
 	devInfo_registerService();
 	legacy_registerService();
@@ -485,6 +486,7 @@ static void start_normal_animation()
 static void resume_from_streaming()
 {
 	if (badge_cfg.ble_always_on) {
+		ble_disable_advertise();
 		enter_animation_mode();
 	} else {
 		start_ble_animation();
@@ -690,13 +692,12 @@ static void menu_select(){
             break;
         case MENU_IDX_BLE:
 			mode = DOWNLOAD;
-			menu_idle_start();
+			menu_idle_stop();
 			btn_onOnePress(KEY1, NULL);
 			btn_onOnePress(KEY2, NULL);
 			btn_onLongPress(KEY1, NULL);
 			btn_onLongPress(KEY2, return_to_menu);
 			if (badge_cfg.ble_security) {
-				menu_idle_stop(); // the PIN has to be typed in first
 				uint16_t auth_code = tmos_rand() % 10000;
 				legacy_set_auth_code(auth_code);
 				ble_enable_advertise();
@@ -726,6 +727,7 @@ static void menu_select(){
             enter_security_submenu();
             break;
         case MENU_IDX_OFF:
+            ble_disable_advertise();
             charging_dismiss();
             mode = POWER_OFF;
             menu_idle_stop();
@@ -988,6 +990,7 @@ static void enter_games_submenu(void)
 
 void return_to_menu()
 {
+    ble_disable_advertise();
     charging_dismiss();
     games_stop();
     stop_all_animation();
@@ -1109,6 +1112,7 @@ static void enter_charging_mode(void)
 {
 	if (mode == POWER_OFF || gs_live_mode || streaming_enabled || gs_rx_is_active())
 		return;
+	ble_disable_advertise();
 	menu_idle_stop();
 	games_stop();
 	stop_all_animation();
@@ -1231,10 +1235,17 @@ void gs_request_stat(void)
 		tmos_set_event(common_taskid, GS_STAT);
 }
 
+uint8_t ble_rx_allowed(void)
+{
+	return mode == DOWNLOAD ? 1 : 0;
+}
+
 void handle_after_rx()
 {
     if (common_taskid == INVALID_TASK_ID)
         return; // still booting, the message is loaded from flash anyway
+    int from_ble = (mode == DOWNLOAD);
+    mode = NORMAL; /* close ble_rx_allowed() immediately; GATT write ACK still completes */
     charging_dismiss();
     is_play_sequentially = 1; // show all parts of the new message
     if (badge_cfg.reset_rx) {
@@ -1245,8 +1256,10 @@ void handle_after_rx()
         sw_state = SW_STOPPED;
         clock_active = 0;
         stop_all_animation();
-        if (badge_cfg.ble_always_on) {
-            // stay reachable and show what was received
+        if (from_ble) {
+            disp_ble_off();
+            tmos_start_task(common_taskid, BLE_OFF_DONE, 1500000 / 625);
+        } else if (badge_cfg.ble_always_on) {
             tmos_set_event(common_taskid, BLE_OFF_DONE);
         } else {
             disp_ble_off();

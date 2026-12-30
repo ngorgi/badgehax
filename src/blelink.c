@@ -122,12 +122,23 @@ static uint8_t  slot_offset = 0;
 static uint8_t  last_total_units = 1;
 static uint8_t  slot_hud_timer = 0;
 
+/* ARC autoranging constants (Q4 dBm = dBm * 16) */
+#define ARC_INIT_MIN_Q4   (-88 * 16)
+#define ARC_INIT_MAX_Q4   (-70 * 16)
+#define ARC_MIN_SPAN_Q4   (16 * 16)  /* 16 dB minimum span so stationary noise never swings */
+#define ARC_ABS_MIN_Q4    (-100 * 16)
+#define ARC_ABS_MAX_Q4    (-30 * 16)
+#define ARC_MAX_FLOOR_Q4  (-76 * 16) /* max never relaxes below -76 dBm */
+
 /* ARC state */
 static uint8_t  arc_flip = 0;
 static uint8_t  surge_seq = 0;
 static uint8_t  surge_timer = 0;
 static uint8_t  arc_prox = 0;      /* 0..255 proximity from strongest peer RSSI */
 static int8_t   strongest_rssi = -127;
+static int16_t  arc_rssi_min_q4 = ARC_INIT_MIN_Q4;
+static int16_t  arc_rssi_max_q4 = ARC_INIT_MAX_Q4;
+static uint8_t  arc_relax_div = 0;
 
 /* KOI state */
 static uint8_t  ripple_seq = 0;
@@ -237,7 +248,7 @@ static void spawn_ripple(uint8_t x, uint8_t y)
 	ripples[oldest].age = 0;
 }
 
-static void recompute_topology(void)
+static void recompute_topology(uint8_t do_relax)
 {
 	uint8_t count = 1;
 	uint8_t rank = 0;
@@ -271,16 +282,41 @@ static void recompute_topology(void)
 	}
 
 	if (count > 1) {
-		int8_t rssi = (int8_t)(best_rssi_q4 >> 4);
-		strongest_rssi = rssi;
-		/* Map -88..-38 dBm -> 0..255 */
-		int target = ((int)rssi + 88) * 255 / 50;
+		int16_t r_q4 = best_rssi_q4;
+		if (r_q4 < ARC_ABS_MIN_Q4) r_q4 = ARC_ABS_MIN_Q4;
+		if (r_q4 > ARC_ABS_MAX_Q4) r_q4 = ARC_ABS_MAX_Q4;
+		strongest_rssi = (int8_t)(r_q4 >> 4);
+
+		/* Fast outward expansion to track actual min/max RSSI */
+		if (r_q4 < arc_rssi_min_q4)
+			arc_rssi_min_q4 = r_q4;
+		if (r_q4 > arc_rssi_max_q4)
+			arc_rssi_max_q4 = r_q4;
+
+		/* Gentle inward relaxation (~0.95 dB/s at 30 FPS) down to 16 dB min span */
+		if (do_relax && ++arc_relax_div >= 2) {
+			arc_relax_div = 0;
+			if ((int)arc_rssi_max_q4 - (int)arc_rssi_min_q4 > ARC_MIN_SPAN_Q4) {
+				if (arc_rssi_max_q4 > r_q4 && arc_rssi_max_q4 > ARC_MAX_FLOOR_Q4)
+					arc_rssi_max_q4--;
+				if ((int)arc_rssi_max_q4 - (int)arc_rssi_min_q4 > ARC_MIN_SPAN_Q4
+				    && arc_rssi_min_q4 < r_q4)
+					arc_rssi_min_q4++;
+			}
+		}
+
+		/* Map Q4 RSSI across [min..max-1dB] -> 0..255 for steady 100% at edge-to-edge */
+		int span = (int)arc_rssi_max_q4 - (int)arc_rssi_min_q4;
+		int eff_span = span - 16;
+		if (eff_span < 16)
+			eff_span = 16;
+		int target = ((int)r_q4 - (int)arc_rssi_min_q4) * 255 / eff_span;
 		if (target < 0) target = 0;
 		if (target > 255) target = 255;
 		arc_prox = (uint8_t)(((uint16_t)arc_prox * 3u + (uint16_t)target) >> 2);
 	} else {
 		strongest_rssi = -127;
-		arc_prox = (uint8_t)(((uint16_t)arc_prox * 7u) >> 3);
+		arc_prox = (uint8_t)(((uint16_t)arc_prox * 3u) >> 2);
 	}
 }
 
@@ -339,13 +375,13 @@ static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
 		if (ex_local_q4 < -32 || ex_local_q4 > ((LED_COLS + 2) << 4))
 			continue;
 		int ey_q4 = bridge_y_q4 + (isin64((int)(sim_tick / 2u) + e * 11 + (ex_world_q4 >> 6)) * 28) / 127;
-		int b = 4 + (prox >> 5);
+		int b = 2 + (prox * 10) / 255;
 		splat_soft(buf, ex_local_q4, ey_q4, 22, b, 1);
 	}
 
 	/* Facing-edge magnetic corona blooming inward from the bezel bridge anchor */
-	int corona_len = 5 + (prox * 20) / 255;
-	int corona_peak = 3 + (prox * 12) / 255;
+	int corona_len = 3 + (prox * 26) / 255;
+	int corona_peak = 1 + (prox * 14) / 255;
 	for (int d = 0; d < corona_len && d < LED_COLS; d++) {
 		int x = edge_x + dir * d;
 		int gap_d = d + 2; /* distance from bezel center (45) */
@@ -364,7 +400,7 @@ static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
 	}
 
 	/* 3 curved magnetic field tendrils pinching into the shared bezel bridge point */
-	int tendril_reach = 8 + (prox * 32) / 255;
+	int tendril_reach = 4 + (prox * 38) / 255;
 	for (int t = 0; t < 3; t++) {
 		int base_y_q4 = (2 + t * 3) << 4;
 		int amp = (t == 1) ? 10 : 18;
@@ -376,28 +412,28 @@ static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
 			/* Pinch to bridge_y_q4 right at the 3-px bezel gap; fan out inward */
 			int pull_y = bridge_y_q4 + ((base_y_q4 - bridge_y_q4) * frac) / 256;
 			int y_q4 = pull_y + (sway * (64 + frac)) / 320;
-			int fade = ((256 - frac) * (4 + (prox * 11) / 255)) >> 8;
+			int fade = ((256 - frac) * (2 + (prox * 13) / 255)) >> 8;
 			splat_soft(buf, x << 4, y_q4, 18, fade, 0);
 		}
 	}
 
 	/* Hot-spot discharge glowing directly on the facing edge at bridge_y */
-	if (prox > 30)
-		splat_soft(buf, edge_x << 4, bridge_y_q4, 24, 3 + (prox * 12) / 255, 1);
+	if (prox > 20)
+		splat_soft(buf, edge_x << 4, bridge_y_q4, 24, 2 + (prox * 13) / 255, 1);
 
 	/* Crackling lightning arcs synchronized at bridge_y across the 3-px bezel gap */
-	int arc_chance = prox > 120 ? (prox - 100) : 0;
+	int arc_chance = prox > 70 ? ((prox - 70) * 255) / 185 : 0;
 	if (surge_timer > 0)
 		arc_chance = 255;
 	if (arc_chance > 0) {
 		uint32_t seed = hash32((sim_tick / 2u) * 2654435761u);
-		int num_bolts = (arc_chance > 130) ? 2 : 1;
+		int num_bolts = (arc_chance > 110) ? 2 : 1;
 		int anchor_y = (bridge_y_q4 + 8) >> 4;
 		if (anchor_y < 1) anchor_y = 1;
 		if (anchor_y > LED_ROWS - 2) anchor_y = LED_ROWS - 2;
 		for (int b = 0; b < num_bolts; b++) {
 			uint32_t bs = hash32(seed + (uint32_t)b * 7919u);
-			if ((bs & 255u) > (uint32_t)(arc_chance + 60))
+			if ((bs & 255u) > (uint32_t)(arc_chance + 70))
 				continue;
 			int reach = 14 + (arc_chance * 29) / 255;
 			if (reach > LED_COLS - 1) reach = LED_COLS - 1;
@@ -752,7 +788,7 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 				if (++ripples[i].age >= 38)
 					ripples[i].active = 0;
 			}
-			recompute_topology();
+			recompute_topology(1);
 			render_and_submit();
 			tmos_start_task(link_taskid, EVT_FRAME_TICK, MS_TO_TMOS(FRAME_PERIOD_MS));
 		}
@@ -800,6 +836,9 @@ void ble_link_start(uint8_t mode)
 	surge_timer = 0;
 	arc_prox = 0;
 	strongest_rssi = -127;
+	arc_rssi_min_q4 = ARC_INIT_MIN_Q4;
+	arc_rssi_max_q4 = ARC_INIT_MAX_Q4;
+	arc_relax_div = 0;
 	ripple_seq = 0;
 
 	fb_grayscale = 0; /* load first frame directly into fb/fb_bcm */
@@ -890,12 +929,12 @@ void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
 		p->last_surge_seq = pkt.param0;
 		p->last_ripple_seq = pkt.ripple_seq;
 	} else {
-		/* EMA smoothing: 3/4 old + 1/4 new */
-		p->rssi_q4 = (int16_t)(((int32_t)p->rssi_q4 * 3 + (int32_t)rssi * 16) / 4);
+		/* EMA smoothing: 1/2 old + 1/2 new (fast proximity response) */
+		p->rssi_q4 = (int16_t)(((int32_t)p->rssi_q4 + (int32_t)rssi * 16) / 2);
 	}
 	p->last_seen_ms = sim_ms;
 
-	recompute_topology();
+	recompute_topology(0);
 
 	/* Phase-lock animation clock strictly to the single leader (lowest MAC) */
 	if (base_slot > 0 && mac_cmp(addr, leader_mac) == 0) {
@@ -938,6 +977,13 @@ uint8_t ble_link_my_slot(void)
 int8_t ble_link_rssi_dbm(void)
 {
 	return strongest_rssi;
+}
+
+void ble_link_arc_range(int8_t *rmin, int8_t *rmax, uint8_t *prox)
+{
+	if (rmin) *rmin = (int8_t)(arc_rssi_min_q4 >> 4);
+	if (rmax) *rmax = (int8_t)(arc_rssi_max_q4 >> 4);
+	if (prox) *prox = arc_prox;
 }
 
 uint8_t ble_link_id_overlay_active(void)

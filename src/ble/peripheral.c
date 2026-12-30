@@ -42,6 +42,8 @@ static uint8 advertData[] = {
 
 // Connection item list
 static peripheralConnItem_t conn_list;
+static uint8_t ble_adv_allowed = 0;
+static uint8_t link_scanning = 0;
 
 static void initConn(peripheralConnItem_t *conn)
 {
@@ -92,7 +94,8 @@ static void link_onTerminated(gapRoleEvent_t *pe)
 	gapTerminateLinkEvent_t *event = (gapTerminateLinkEvent_t *)pe;
 	GAPRole_TerminateLink(pe->linkCmpl.connectionHandle);
 	legacy_reset_auth(); //clears authorised flag on disconnect
-	enable_advertising(TRUE);
+	if (ble_adv_allowed || link_scanning)
+		enable_advertising(TRUE);
 
 	if(event->connectionHandle == conn_list.connHandle) {
 		conn_list.connHandle = GAP_CONNHANDLE_INIT;
@@ -177,14 +180,16 @@ static uint16 peripheral_task(uint8 task_id, uint16 events)
 
 void ble_enable_advertise()
 {
-	uint8 e = TRUE;
-	GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8), &e);
+	ble_adv_allowed = 1;
+	enable_advertising(TRUE);
 }
 
 void ble_disable_advertise()
 {
-	uint8 e = FALSE;
-	GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8), &e);
+	ble_adv_allowed = 0;
+	enable_advertising(FALSE);
+	if (conn_list.connHandle != GAP_CONNHANDLE_INIT)
+		GAPRole_TerminateLink(conn_list.connHandle);
 }
 
 // len should not exceed 20 chars excluding null-terminate char. Otherwise it
@@ -275,7 +280,6 @@ void peripheral_init()
 /* ------------------------------------------------------------------------- */
 static uint8 link_central_taskid = INVALID_TASK_ID;
 static ble_link_rx_cb_t link_rx_cb = NULL;
-static uint8_t link_scanning = 0;
 static uint32_t link_rx_all_cnt = 0;
 static uint32_t link_rx_bl_cnt = 0;
 static uint8_t link_last_disc_rc = 0xFF;
@@ -386,7 +390,7 @@ void ble_link_radio_update(const uint8_t *payload, uint8_t len)
 
 void ble_link_radio_stop(void)
 {
-	uint8 e = badge_cfg.ble_always_on ? TRUE : FALSE;
+	uint8 e = ble_adv_allowed ? TRUE : FALSE;
 
 	link_scanning = 0;
 	GAPRole_CentralCancelDiscovery();

@@ -10,7 +10,7 @@ enum { ENTRY_ANIMATION, ENTRY_PAIRING, ENTRY_CLOCK, ENTRY_GAMES, ENTRY_SECURITY,
 static void start_with_message(void)
 {
 	start();
-	check(send(still(1)) == 0, "message accepted");
+	check(send_usb(still(1)) == 0, "message accepted");
 	run(1000);
 	check(mode == NORMAL && shows(1), "message is on the display");
 }
@@ -59,19 +59,26 @@ static void menu(void)
 static void pairing(void)
 {
 	start_with_message();
-	open_entry(ENTRY_PAIRING);
-	check(mode == DOWNLOAD, "BT-PAIRING opens");
-	run(1500);
-	press(&key1, TAP);
-	check(seen.advertising, "Bluetooth is on");
-	run(12000);
-	check(mode == NORMAL && shows(1), "after 10 s the message is back");
-	check(seen.advertising, "Bluetooth stays on");
+	check(!seen.advertising, "Bluetooth is off by default");
+	check(send(still(2)) != 0, "BLE message rejected outside BT-PAIRING");
+	check(command("02 00") != 0, "BLE command rejected outside BT-PAIRING");
+	check(shows(1), "display unchanged after rejected BLE writes");
 
 	open_entry(ENTRY_PAIRING);
+	check(mode == DOWNLOAD && seen.advertising, "BT-PAIRING opens and enables Bluetooth");
+	run(15000);
+	check(mode == DOWNLOAD && seen.advertising, "BT-PAIRING stays open until used or exited");
+
 	check(send(still(2)) == 0, "a message is accepted in BT-PAIRING");
-	run(1000);
-	check(shows(2), "and displayed");
+	run(2000);
+	check(mode == NORMAL && shows(2) && !seen.advertising,
+			"message displayed and Bluetooth turns off automatically");
+	check(send(still(1)) != 0, "BLE message rejected again after transfer completes");
+
+	open_entry(ENTRY_PAIRING);
+	check(mode == DOWNLOAD && seen.advertising, "BT-PAIRING re-opens");
+	press(&key2, HOLD);
+	check(mode == MENU && !seen.advertising, "leaving BT-PAIRING turns Bluetooth off");
 }
 
 static void clock_mode(void)
@@ -82,8 +89,9 @@ static void clock_mode(void)
 	m->data[41] = 23; // time of day in the message
 	m->data[42] = 59;
 	m->data[43] = 30;
-	send(m);
-	run(1000);
+	open_entry(ENTRY_PAIRING);
+	check(send(m) == 0, "time message accepted in BT-PAIRING");
+	run(2000);
 	check(seen.rtc_set == 0, "the clock of the Bluetooth stack is left alone");
 	open_entry(ENTRY_CLOCK);
 	press(&key2, HOLD);
@@ -105,7 +113,7 @@ static void games(void)
 	press(&key2, HOLD);
 	run(900);
 	check(mode == GAME, "Snake runs");
-	send(still(2));
+	send_usb(still(2));
 	run(1000);
 	for (int i = 0; i < 40; i++) {
 		run(500);
@@ -134,20 +142,20 @@ static void pin(void)
 	press(&key2, TAP); // the arrow starts at DISABLE, the current state
 	press(&key2, HOLD);
 	check(badge_cfg.ble_security == 1, "SECURITY is on");
-	check(send(still(1)) != 0, "a message without the PIN is rejected");
-	check(legacy_ble_rx(packet, 16) != 0, "0000 is not the PIN");
 
 	run(12000);
 	open_entry(ENTRY_PAIRING);
 	run(20000);
-	check(mode == DOWNLOAD, "the PIN stays on the display");
+	check(mode == DOWNLOAD && seen.advertising, "the PIN stays on the display");
+	check(send(still(1)) != 0, "a message without the PIN is rejected");
+	check(legacy_ble_rx(packet, 16) != 0, "0000 is not the PIN");
 	for (int i = 0; i < 10000 && !unlocked; i++) {
 		snprintf((char *)packet, sizeof(packet), "%04d", i);
 		unlocked = legacy_ble_rx(packet, 16) == 0;
 	}
 	check(unlocked && send(still(1)) == 0, "with the PIN the message is accepted");
-	run(1000);
-	check(shows(1), "and displayed");
+	run(2000);
+	check(shows(1) && !seen.advertising, "and displayed, Bluetooth turns off again");
 }
 
 /* Power ---------------------------------------------------------------------------- */
@@ -298,6 +306,7 @@ static void off_and_on(void)
 static void goes_off_from_menu(void)
 {
 	start_with_message();
+	open_entry(ENTRY_PAIRING);
 	check(command("04 00 00") == 0 && command("06") == 0, "Bluetooth is not always on");
 	switch_off();
 	run(100);
@@ -330,6 +339,7 @@ static void log_is_right(void)
 
 	board.off_seconds = 100000;
 	key1_held();
+	open_entry(ENTRY_PAIRING);
 	for (int i = 0; i < 4; i++) {
 		sprintf(hex, "08 04 %02x", i);
 		check(command(hex) == 0 && seen.data_len == 8, "the badge tells an entry of the log");
@@ -377,6 +387,7 @@ static void off_log_full(void)
 static void goes_off_by_command(void)
 {
 	start_with_message();
+	open_entry(ENTRY_PAIRING);
 	command("01 00");
 	run(100);
 	check(seen.power_off && seen.rtc_set == 1, "the badge goes off, the time starts at 0");
@@ -392,7 +403,7 @@ static void off_by_command(void)
 static void goes_off_without_key1(void)
 {
 	run(4000);
-	send(still(1));
+	send_usb(still(1));
 	run(1000);
 	select_off();
 	press(&key2, HOLD);
@@ -545,7 +556,7 @@ static void two_parts(void)
 	start();
 	press(&key2, TAP); // stops at one part
 	run(300);
-	send(two_pictures());
+	send_usb(two_pictures());
 	check(shows_both(), "a new message shows all its parts again");
 }
 
@@ -571,7 +582,7 @@ static void width_41(void)
 	picture(1, columns);
 	message_start(&m);
 	message_add(&m, FIXED, columns, 41);
-	send(&m);
+	send_usb(&m);
 	run(1000);
 	for (int i = 0; i < 600; i++) {
 		run(50);
@@ -588,14 +599,14 @@ static void blank_messages(void)
 	start_with_message();
 	message_start(&m);
 	message_add(&m, FIXED, columns, 8);
-	send(&m);
+	send_usb(&m);
 	run(1000);
 	check(pixels() == 0, "a blank message clears the display");
 	message_start(&m);
-	check(send(&m) == 0, "a message without any part does no harm");
+	check(send_usb(&m) == 0, "a message without any part does no harm");
 	run(2000);
 	check(pixels() == 0, "the display stays dark");
-	send(still(2));
+	send_usb(still(2));
 	run(1000);
 	check(shows(2), "the next message is displayed");
 }
@@ -610,21 +621,21 @@ static void oversized(void)
 	start_with_message();
 	message_start(&m);
 	message_add(&m, LEFT, columns, 8 * (LEGACY_MAX_CHUNKS + 1));
-	check(send(&m) != 0, "a message that is too large is rejected");
+	check(send_usb(&m) != 0, "a message that is too large is rejected");
 	message_start(&m);
 	for (int part = 0; part < 6; part++)
 		message_add(&m, LEFT, columns, 8 * 900);
-	check(send(&m) != 0, "a very large one too");
+	check(send_usb(&m) != 0, "a very large one too");
 	run(1000);
 	check(shows(1), "the old message stays");
 
 	message_start(&m);
 	message_add(&m, LEFT, columns, 8 * LEGACY_MAX_CHUNKS);
 	for (int i = 0; i < 8; i++) {
-		check(send(&m) == 0, "the largest one that fits is accepted");
+		check(send_usb(&m) == 0, "the largest one that fits is accepted");
 		run(1500);
 	}
-	send(still(2));
+	send_usb(still(2));
 	run(1000);
 	check(shows(2), "a normal message works afterwards");
 }
@@ -635,7 +646,7 @@ static void streaming(void)
 	bool steady = true;
 
 	start_with_message();
-	press(&key2, HOLD);
+	open_entry(ENTRY_PAIRING);
 	check(command("02 00") == 0, "streaming on");
 	for (int x = 0; x < LED_COLS; x++)
 		strcat(frame, "5505");
@@ -647,7 +658,7 @@ static void streaming(void)
 	check(steady, "it stays for 15 s, the menu does not get in the way");
 	check(command("02 01") == 0, "streaming off");
 	run(1000);
-	check(shows(1), "the message is back");
+	check(shows(1) && !seen.advertising, "the message is back and Bluetooth is off");
 }
 
 /* Settings --------------------------------------------------------------------------- */
@@ -655,6 +666,7 @@ static void streaming(void)
 static void settings(void)
 {
 	start_with_message();
+	open_entry(ENTRY_PAIRING);
 	check(command("08 01 03") == 0 && command("06") == 0, "brightness 3 saved");
 	check(command("08 01 01") == 0 && command("06") == 0, "brightness 1 saved over it");
 	data_write_highscore(42);
@@ -769,7 +781,7 @@ static void find_key1(void)
 
 	wire_key1();
 	run(4000);
-	send(still(1));
+	send_usb(still(1));
 	run(1500);
 	press(&key2, TAP);
 	check(badge_cfg.key1_pin == KEY1_UNKNOWN, "KEY1 is not known at first");
@@ -813,6 +825,7 @@ static void key1_query(void)
 {
 	board.pin = 13;
 	run(4000);
+	open_entry(ENTRY_PAIRING);
 	check(command("08 02") == 0x7F, "KEY1 is not known");
 	press(&key1, TAP);
 	check(command("08 02") == 13, "it is on PA13 and active low");
@@ -880,9 +893,10 @@ static void key1_wrong(void)
 	badge_cfg.key1_pin = 6;
 	badge_cfg.key1_high = 0;
 	btn_key1_set(6, 0);
-	send(still(1));
+	send_usb(still(1));
 	run(15000);
 	check(shows(1), "the message is displayed anyway");
+	open_entry(ENTRY_PAIRING);
 	check(command("08 03") == 0 && command("08 02") == 0x7F, "the pin can be forgotten");
 	run(6000);
 	press(&key1, TAP);
@@ -1005,8 +1019,8 @@ static void grayscale_anim_after_restart(void)
 	check(fb_grayscale == 1 && (shows_gs(0) || shows_gs(1) || shows_gs(2)),
 			"4-bit grayscale animation persists after restart");
 
-	// Sending a legacy wang message switches cleanly back to 1-bit mode
-	check(send(still(1)) == 0, "legacy message accepted after grayscale");
+	// Sending a legacy wang message over USB switches cleanly back to 1-bit mode
+	check(send_usb(still(1)) == 0, "legacy message accepted after grayscale");
 	run(1500);
 	check(fb_grayscale == 0 && shows(1), "legacy message replaces grayscale mode");
 }
@@ -1147,10 +1161,24 @@ static void ble_link_modes(void)
 		run(40);
 	}
 	int near_energy = gs_energy();
+	int8_t rmin = 0, rmax = 0;
+	uint8_t prox = 0;
+	ble_link_arc_range(&rmin, &rmax, &prox);
 	check(ble_link_unit_count() == 2 && ble_link_rssi_dbm() > -50,
 			"ARC tracks peer and smooths RSSI");
+	check(rmax >= -42 && prox >= 240,
+			"ARC autoranging expands max RSSI upward and reaches near-100% proximity");
 	check(near_energy > far_energy,
 			"ARC brightens strongly as badges get closer");
+
+	// Weaker RSSI (-94 dBm) expands min bound downward
+	for (int i = 0; i < 16; i++) {
+		pkt.sim_tick++;
+		ble_link_on_rx(mac_hi1, -94, (const uint8_t *)&pkt, sizeof(pkt));
+		run(40);
+	}
+	ble_link_arc_range(&rmin, &rmax, &prox);
+	check(rmin <= -92, "ARC autoranging expands min RSSI downward on weak signal");
 
 	// Return to menu stops radio & exits grayscale
 	press(&key2, HOLD);
@@ -1164,6 +1192,7 @@ static void ble_link_modes(void)
 	press(&key2, HOLD);
 	check(mode == GAME && ble_link_active() == BLELINK_KOI && fb_grayscale == 1 && seen.ble_link_active,
 			"KOI POND starts in 4-bit grayscale with BLE link radio active");
+	check(send(still(2)) != 0, "BLE GATT writes rejected during KOI POND");
 	check(ble_link_unit_count() == 1 && ble_link_my_slot() == 0,
 			"KOI POND starts solo (11x44)");
 	check(!ble_link_id_overlay_active(),
@@ -1302,7 +1331,7 @@ static void charging_screen(void)
 static void without_key1(void)
 {
 	run(4000);
-	send(still(1));
+	send_usb(still(1));
 	run(1000);
 	select_off();
 	press(&key2, HOLD);
