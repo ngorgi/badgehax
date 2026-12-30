@@ -78,6 +78,7 @@ src/ngctrl.c \
 src/ble/setup.c \
 src/ble/peripheral.c \
 src/data.c \
+src/gsanim.c \
 src/usb/utils.c \
 src/usb/setup.c \
 src/usb/ctrl.c \

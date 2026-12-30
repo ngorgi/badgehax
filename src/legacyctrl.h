@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 void handle_after_rx();
+void gs_notify_result(int ok);
+void gs_live_frame_received(void);
 void clock_sync(uint8_t hour, uint8_t minute, uint8_t second);
 int legacy_ble_rx(uint8_t *val, uint16_t len);
 int legacy_usb_rx(uint8_t *buf, uint16_t len);

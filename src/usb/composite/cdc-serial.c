@@ -91,10 +91,30 @@ static USB_ENDP_DESCR rx_ep_desc = {
 	.bInterval = 0xff
 };
 
+static uint8_t cdc_line_coding[7] = {
+	0x00, 0xC2, 0x01, 0x00, /* 115200 baud, little-endian */
+	0x00,                   /* 1 stop bit */
+	0x00,                   /* no parity */
+	0x08                    /* 8 data bits */
+};
+
 static void cdc_request_handler(USB_SETUP_REQ * request)
 {
 	_TRACE();
-	// Handle CDC Class Request here
+	switch (request->bRequest) {
+	case 0x20: /* SET_LINE_CODING */
+		R8_UEP0_CTRL = RB_UEP_R_TOG | UEP_R_RES_ACK | UEP_T_RES_NAK;
+		break;
+	case 0x21: /* GET_LINE_CODING */
+		ctrl_start_load_block(cdc_line_coding, sizeof(cdc_line_coding));
+		break;
+	case 0x22: /* SET_CONTROL_LINE_STATE */
+		ctrl_ack();
+		break;
+	default:
+		ctrl_ack();
+		break;
+	}
 }
 
 static void noti_ep_handler()
@@ -103,28 +123,26 @@ static void noti_ep_handler()
 	// Handle Subclass Request here
 }
 
-static volatile uint16_t transferred;
+static volatile uint16_t transferred = 1;
 
 static void data_ep_handler()
 {
 	_TRACE();
-	static int tog;
 
-	uint8_t token = R8_USB_INT_ST & MASK_UIS_TOKEN;
+	uint8_t st = R8_USB_INT_ST;
+	uint8_t token = st & MASK_UIS_TOKEN;
 	switch(token) {
 	case UIS_TOKEN_OUT:
-		if (on_write)
-			on_write(data_ep_out, R8_USB_RX_LEN);
-		tog = !tog;
-		set_handshake(DATA_EP_NUM, USB_ACK, tog, 0);
+		if (st & RB_UIS_TOG_OK) {
+			if (on_write)
+				on_write(data_ep_out, R8_USB_RX_LEN);
+			R8_UEP3_CTRL = (R8_UEP3_CTRL ^ RB_UEP_R_TOG) & ~MASK_UEP_R_RES;
+		}
 		break;
 
 	case UIS_TOKEN_IN:
-		if (transferred == 0) {
-			transferred = 1;
-		} else {
-			set_handshake(DATA_EP_NUM, USB_NAK, 1, 0);
-		}
+		R8_UEP3_CTRL = ((R8_UEP3_CTRL ^ RB_UEP_T_TOG) & ~MASK_UEP_T_RES) | UEP_T_RES_NAK;
+		transferred = 1;
 		break;
 	
 	default:
@@ -139,13 +157,10 @@ void cdc_fill_IN(uint8_t *buf, uint8_t len)
 	if (len > tx_ep_desc.wMaxPacketSize)
 		return;
 
-	static int tog;
-
 	memcpy(data_ep_in, buf, len);
-	set_handshake(DATA_EP_NUM, USB_ACK, tog, len);
-
-	tog = !tog;
+	R8_UEP3_T_LEN = len;
 	transferred = 0;
+	R8_UEP3_CTRL = (R8_UEP3_CTRL & ~MASK_UEP_T_RES) | UEP_T_RES_ACK;
 }
 
 static int wait_until_sent(uint16_t timeout_ms)

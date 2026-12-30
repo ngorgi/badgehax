@@ -29,6 +29,7 @@ extern uint32_t enabled_irqs;
 #define PFIC_EnableIRQ(irq) (enabled_irqs |= 1u << (irq))
 #define PFIC_DisableAllIRQ() NOTHING
 #define SYS_DisableAllIrq(before) (*(before) = enabled_irqs, enabled_irqs = 0)
+#define SYS_RecoverIrq(before) (enabled_irqs = (before))
 
 typedef enum { GPIO_ModeIN_Floating, GPIO_ModeIN_PU, GPIO_ModeIN_PD } GPIOModeTypeDef;
 enum { GPIO_ITMode_FallEdge, GPIO_ITMode_RiseEdge };
@@ -88,6 +89,7 @@ void sys_safe_access_disable(void);
 
 #define TMR0_3_IT_CYC_END 1
 #define TMR0_TimerInit(cycles) NOTHING
+#define TMR0_PWMCycleCfg(cyc) NOTHING
 #define TMR0_ITCfg(state, flag) NOTHING
 #define TMR0_GetITFlag(flag) 1
 #define TMR0_ClearITFlag(flag) NOTHING

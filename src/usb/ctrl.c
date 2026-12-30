@@ -44,26 +44,22 @@ static void ep_handler()
 
 	/* Each interface will have their own request handler */
 	uint8_t recip = request->bRequestType & USB_REQ_RECIP_MASK;
-	if (recip == USB_REQ_RECIP_INTERF) {
-		route_interfaces(request);
-		return;
-	}
-
 	uint8_t token = R8_USB_INT_ST & MASK_UIS_TOKEN;
 	switch(token) {
 
 	case UIS_TOKEN_SETUP:
 		print_setuppk(req);
 
-		if (recip == USB_REQ_RECIP_DEVICE) {
+		if (recip == USB_REQ_RECIP_INTERF) {
+			route_interfaces(request);
+		} else if (recip == USB_REQ_RECIP_DEVICE) {
 			handle_devreq(request);
 		}
 		break;
 
 	case UIS_TOKEN_OUT:
-		if (req == USB_CLEAR_FEATURE) {
-			ctrl_ack();
-		}
+		ctrl_ack();
+		break;
 
 	case UIS_TOKEN_IN:
 		R8_USB_DEV_AD = address;

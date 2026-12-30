@@ -55,7 +55,10 @@ void run(int ms)
 
 static void tick(void)
 {
+	extern void gs_vsync_latch(void);
 	now += 1000;
+	if (now % 17000 == 0)
+		gs_vsync_latch();
 	if (now % 20000 == 0)
 		TMR3_IRQHandler();
 }

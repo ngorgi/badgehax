@@ -5,6 +5,7 @@
 #include "button.h"
 #include "config.h"
 #include "data.h"
+#include "gsanim.h"
 #include "legacyctrl.h"
 #include "ngctrl.h"
 #include "offlog.h"
@@ -15,7 +16,11 @@
 /* From main.c of the firmware */
 enum { MENU, NORMAL, DOWNLOAD, CLOCK, GAME, POWER_OFF };
 extern volatile uint16_t fb[LED_COLS];
+extern volatile uint16_t fb_hi[LED_COLS];
+extern volatile uint8_t fb_grayscale;
+extern volatile uint8_t gs_vsync_pending;
 extern volatile int mode;
+void TMR0_IRQHandler(void);
 
 /* Prints failures, and with -v everything else too. A failure ends the test program
  * with an error in the end, the test itself goes on. */

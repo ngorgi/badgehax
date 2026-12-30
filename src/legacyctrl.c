@@ -3,6 +3,7 @@
 #include "leddrv.h"
 #include "debug.h"
 #include "legacyctrl.h"
+#include "gsanim.h"
 #include "config.h"
 #include "CH58x_common.h"
 #include "usb/usb.h"
@@ -141,6 +142,19 @@ int legacy_usb_rx(uint8_t *buf, uint16_t len)
 	PRINT("dump first 8 bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
 				buf[0], buf[1], buf[2], buf[3],
 				buf[4], buf[5], buf[6], buf[7]);
+
+	int gs = gs_rx_feed(buf, len);
+	if (gs != 0) {
+		if (gs == 1) {
+			gs_notify_result(1);
+			handle_after_rx();
+		} else if (gs == 3) {
+			gs_live_frame_received();
+		} else if (gs < 0) {
+			gs_notify_result(0);
+		}
+		return gs < 0 ? gs : 0;
+	}
 
 	int ret = rx_add(RX_USB, buf, len);
 	if (ret < 0)

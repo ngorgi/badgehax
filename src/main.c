@@ -27,6 +27,7 @@
 
 #include "usb/usb.h"
 #include "legacyctrl.h"
+#include "gsanim.h"
 
 #define NEXT_STATE(v, min, max) \
 				(v)++; \
@@ -78,6 +79,14 @@ static const char *menu_labels[] = {
 #define STOPWATCH_TICK  	(1 << 6)
 #define BLE_OFF_DONE 		(1 << 7)
 #define MENU_IDLE           (1 << 8)
+#define GS_NEXT_STEP        (1 << 9)
+#define GS_NOTIFY           (1 << 10)
+#define GS_LIVE_ENTER       (1 << 11)
+
+#define TMR0_1BIT_TICKS     ((FREQ_SYS / 2000) / 2)
+#define TMR0_GS_P0_TICKS    (FREQ_SYS / 1000000 * 15)
+#define TMR0_GS_P1_TICKS    (FREQ_SYS / 1000000 * 85)
+#define TMR0_GS_P2_TICKS    (FREQ_SYS / 1000000 * 665)
 
 typedef enum {
     SW_STOPPED,
@@ -90,6 +99,13 @@ static uint32_t sw_centiseconds = 0;
 static tmosTaskID common_taskid = INVALID_TASK_ID ;
 
 volatile uint16_t fb[LED_COLS] = {0};
+volatile uint16_t fb_hi[LED_COLS] = {0};
+volatile uint16_t fb_next[LED_COLS] = {0};
+volatile uint16_t fb_hi_next[LED_COLS] = {0};
+volatile uint8_t fb_grayscale = 0;
+volatile uint8_t gs_vsync_pending = 0;
+static volatile uint8_t gs_live_mode = 0;
+static volatile int8_t gs_notify_status = 0;
 volatile int mode, is_play_sequentially = 1;
 static int clock_active = 0;
 
@@ -99,6 +115,7 @@ static void mode_setup_normal();
 static void enter_animation_mode();
 static void menu_idle_start();
 static void menu_idle_stop();
+static void games_stop();
 static void disp_clock();
 static void disp_menu();
 static void menu_up();
@@ -113,6 +130,10 @@ static void bt_pairing_bypass();
 __HIGH_CODE
 static void bm_transition()
 {
+	if (gs_anim_active()) {
+		gs_anim_restart();
+		return;
+	}
 	if (is_play_sequentially) {
 		is_play_sequentially = 0;
 		bmlist_gohead();
@@ -239,6 +260,24 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 			reset_jump();
 		}
 
+		static uint32_t gs_last_bytes;
+		static uint8_t gs_stall_ticks;
+		if (gs_rx_is_active()) {
+			uint32_t cur = gs_rx_bytes();
+			if (cur == gs_last_bytes) {
+				if (++gs_stall_ticks >= 15) {
+					gs_rx_abort();
+					gs_stall_ticks = 0;
+				}
+			} else {
+				gs_last_bytes = cur;
+				gs_stall_ticks = 0;
+			}
+		} else {
+			gs_last_bytes = 0;
+			gs_stall_ticks = 0;
+		}
+
 		return events ^ SCAN_BOOTLD_BTN;
 	}
 
@@ -286,6 +325,49 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 			return_to_menu();
 		}
 		return events ^ BLE_OFF_DONE;
+	}
+
+	if (events & GS_NEXT_STEP) {
+		if (gs_rx_is_active()) {
+			tmos_start_task(common_taskid, GS_NEXT_STEP, 50000 / 625);
+		} else if (gs_anim_active()) {
+			uint16_t delay = gs_anim_step();
+			uint32_t ticks = (uint32_t)delay * 1000 / 625;
+			tmos_start_task(common_taskid, GS_NEXT_STEP, ticks ? ticks : 1);
+		}
+		return events ^ GS_NEXT_STEP;
+	}
+
+	if (events & GS_LIVE_ENTER) {
+		menu_idle_stop();
+		games_stop();
+		tmos_stop_task(common_taskid, ANI_NEXT_STEP);
+		tmos_stop_task(common_taskid, ANI_MARQUE);
+		tmos_stop_task(common_taskid, ANI_FLASH);
+		tmos_stop_task(common_taskid, BLE_NEXT_STEP);
+		tmos_stop_task(common_taskid, GS_NEXT_STEP);
+		tmos_stop_task(common_taskid, CLOCK_TICK);
+		tmos_stop_task(common_taskid, STOPWATCH_TICK);
+		sw_state = SW_STOPPED;
+		clock_active = 0;
+		gs_anim_stop();
+		mode = NORMAL;
+		fb_grayscale = 1;
+		btn_onOnePress(KEY1, NULL);
+		btn_onOnePress(KEY2, NULL);
+		btn_onLongPress(KEY1, NULL);
+		btn_onLongPress(KEY2, return_to_menu);
+		return events ^ GS_LIVE_ENTER;
+	}
+
+	if (events & GS_NOTIFY) {
+		int8_t st = gs_notify_status;
+		gs_notify_status = 0;
+		if (st > 0)
+			cdc_tx_poll((uint8_t *)"GM4A OK\n", 8, 50);
+		else if (st < 0)
+			cdc_tx_poll((uint8_t *)"GM4A ERR\n", 9, 50);
+		return events ^ GS_NOTIFY;
 	}
 
 	return 0;
@@ -373,7 +455,15 @@ static void stop_all_animation()
 	tmos_stop_task(common_taskid, ANI_MARQUE);
 	tmos_stop_task(common_taskid, ANI_FLASH);
 	tmos_stop_task(common_taskid, BLE_NEXT_STEP);
+	tmos_stop_task(common_taskid, GS_NEXT_STEP);
+	gs_anim_stop();
+	gs_vsync_pending = 0;
+	gs_live_mode = 0;
+	fb_grayscale = 0;
 	memset(fb, 0, sizeof(fb));
+	memset((void *)fb_hi, 0, sizeof(fb_hi));
+	memset((void *)fb_next, 0, sizeof(fb_next));
+	memset((void *)fb_hi_next, 0, sizeof(fb_hi_next));
 }
 
 int streaming_enabled;
@@ -913,8 +1003,27 @@ static void mode_setup_normal()
 	btn_onOnePress(KEY2, bm_transition);
 	btn_onLongPress(KEY1, NULL);
 	btn_onLongPress(KEY2, return_to_menu);
-	reload_bmlist();
-	start_normal_animation();
+	if (gs_anim_load()) {
+		tmos_stop_task(common_taskid, ANI_NEXT_STEP);
+		tmos_stop_task(common_taskid, ANI_MARQUE);
+		tmos_stop_task(common_taskid, ANI_FLASH);
+		tmos_stop_task(common_taskid, BLE_NEXT_STEP);
+		gs_live_mode = 0;
+		fb_grayscale = 0; /* load frame 0 directly into fb/fb_hi */
+		uint16_t delay = gs_anim_step();
+		fb_grayscale = 1;
+		uint32_t ticks = (uint32_t)delay * 1000 / 625;
+		tmos_start_task(common_taskid, GS_NEXT_STEP, ticks ? ticks : 1);
+	} else {
+		tmos_stop_task(common_taskid, GS_NEXT_STEP);
+		gs_anim_stop();
+		gs_vsync_pending = 0;
+		gs_live_mode = 0;
+		fb_grayscale = 0;
+		memset((void *)fb_hi, 0, sizeof(fb_hi));
+		reload_bmlist();
+		start_normal_animation();
+	}
 }
 
 static void enter_animation_mode()
@@ -973,6 +1082,52 @@ static void wait_for_switch_on()
     }
     offlog_add(OFFLOG_WOKEN, keys);
     poweroff(true);
+}
+
+void gs_vsync_latch(void)
+{
+	if (!gs_vsync_pending)
+		return;
+	for (int k = 0; k < LED_COLS; k++) {
+		fb[k] = fb_next[k];
+		fb_hi[k] = fb_hi_next[k];
+	}
+	gs_vsync_pending = 0;
+}
+
+void gs_stage_frame(const uint16_t *lo, const uint16_t *hi)
+{
+	if (!fb_grayscale) {
+		gs_vsync_pending = 0;
+		for (int k = 0; k < LED_COLS; k++) {
+			fb[k] = lo[k];
+			fb_hi[k] = hi[k];
+		}
+		return;
+	}
+	gs_vsync_pending = 0;
+	for (int k = 0; k < LED_COLS; k++) {
+		fb_next[k] = lo[k];
+		fb_hi_next[k] = hi[k];
+	}
+	gs_vsync_pending = 1;
+}
+
+void gs_live_frame_received(void)
+{
+	fb_grayscale = 1;
+	if (!gs_live_mode) {
+		gs_live_mode = 1;
+		if (common_taskid != INVALID_TASK_ID)
+			tmos_set_event(common_taskid, GS_LIVE_ENTER);
+	}
+}
+
+void gs_notify_result(int ok)
+{
+	gs_notify_status = ok ? 1 : -1;
+	if (common_taskid != INVALID_TASK_ID)
+		tmos_set_event(common_taskid, GS_NOTIFY);
 }
 
 void handle_after_rx()
@@ -1078,20 +1233,68 @@ __HIGH_CODE
 void TMR0_IRQHandler(void)
 {
 	static int i;
+	static uint8_t gs_dcol, gs_phase, was_gs;
 	int state;
 
 	if (TMR0_GetITFlag(TMR0_3_IT_CYC_END)) {
-		i++;
-		state = i&3;
+		TMR0_ClearITFlag(TMR0_3_IT_CYC_END);
 
-		if (state == 0) {
-			if ((i >> 1) >= LED_COLS)
-				i = 0;
-			led_write2dcol(i >> 2, fb[i >> 1], fb[(i >> 1) + 1]);
-		}
-		else if (state > (badge_cfg.led_brightness&3))
+		if (fb_grayscale) {
 			leds_releaseall();
 
-		TMR0_ClearITFlag(TMR0_3_IT_CYC_END);
+			if (gs_dcol == 0 && gs_phase == 0)
+				gs_vsync_latch();
+
+			uint8_t dcol = gs_dcol;
+			int col = dcol << 1;
+			uint16_t lo1 = fb[col],     hi1 = fb_hi[col];
+			uint16_t lo2 = fb[col + 1], hi2 = fb_hi[col + 1];
+			uint16_t out1, out2;
+			uint32_t next_ticks;
+
+			if (gs_phase == 0) {
+				out1 = lo1 | hi1;
+				out2 = lo2 | hi2;
+				next_ticks = TMR0_GS_P0_TICKS;
+				gs_phase = 1;
+			} else if (gs_phase == 1) {
+				out1 = hi1;
+				out2 = hi2;
+				next_ticks = TMR0_GS_P1_TICKS;
+				gs_phase = 2;
+			} else {
+				out1 = lo1 & hi1;
+				out2 = lo2 & hi2;
+				next_ticks = TMR0_GS_P2_TICKS;
+				gs_phase = 0;
+				gs_dcol++;
+				if ((gs_dcol << 1) >= LED_COLS)
+					gs_dcol = 0;
+			}
+
+			if (out1 | out2)
+				led_write2dcol(dcol, out1, out2);
+
+			TMR0_TimerInit(next_ticks);
+			was_gs = 1;
+		} else {
+			if (was_gs) {
+				was_gs = 0;
+				gs_dcol = 0;
+				gs_phase = 0;
+				TMR0_TimerInit(TMR0_1BIT_TICKS);
+			}
+
+			i++;
+			state = i&3;
+
+			if (state == 0) {
+				if ((i >> 1) >= LED_COLS)
+					i = 0;
+				led_write2dcol(i >> 2, fb[i >> 1], fb[(i >> 1) + 1]);
+			}
+			else if (state > (badge_cfg.led_brightness&3))
+				leds_releaseall();
+		}
 	}
 }
