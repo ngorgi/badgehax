@@ -99,7 +99,7 @@ static void games(void)
 	}
 	check(steady, "a message ends the game and stays on the display");
 
-	for (int game = 0; game < 3; game++) {
+	for (int game = 0; game < 4; game++) {
 		if (game == 0)
 			open_entry(ENTRY_GAMES);
 		else
@@ -1501,6 +1501,130 @@ static void charging_screen(void)
 			"live G16F stream dismisses charging screen cleanly");
 }
 
+static void pack_wall_6bpp(uint8_t out[GS64_FRAME_BYTES], uint8_t seed)
+{
+	uint8_t raw[LED_ROWS * LED_COLS];
+	for (int i = 0; i < LED_ROWS * LED_COLS; i++)
+		raw[i] = (uint8_t)((i * 3 + seed * 7) & 63u);
+	for (int i = 0; i < (LED_ROWS * LED_COLS) / 4; i++) {
+		uint32_t v = (uint32_t)raw[i * 4 + 0]
+		           | ((uint32_t)raw[i * 4 + 1] << 6)
+		           | ((uint32_t)raw[i * 4 + 2] << 12)
+		           | ((uint32_t)raw[i * 4 + 3] << 18);
+		out[i * 3 + 0] = (uint8_t)(v & 0xFFu);
+		out[i * 3 + 1] = (uint8_t)((v >> 8) & 0xFFu);
+		out[i * 3 + 2] = (uint8_t)((v >> 16) & 0xFFu);
+	}
+}
+
+static bool shows_wall_seed(uint8_t seed)
+{
+	const volatile uint8_t *f = grey_fb[grey_front];
+	for (int i = 0; i < LED_ROWS * LED_COLS; i++) {
+		uint8_t exp = (uint8_t)((i * 3 + seed * 7) & 63u);
+		if (f[i] != exp)
+			return false;
+	}
+	return true;
+}
+
+static void inject_wall_rf(uint8_t slot, uint8_t seq, const uint8_t px[GS64_FRAME_BYTES], bool commit)
+{
+	uint8_t pkt[126];
+	for (int c = 0; c < 3; c++) {
+		pkt[0] = 'W';
+		pkt[1] = 'L';
+		pkt[2] = (uint8_t)(((uint8_t)c << 6) | (slot & 0x0Fu));
+		pkt[3] = seq;
+		pkt[4] = 0;
+		memcpy(pkt + 5, px + c * 121, 121);
+		ble_link_wall_on_rx(pkt, 126);
+	}
+	if (commit) {
+		pkt[0] = 'W';
+		pkt[1] = 'L';
+		pkt[2] = (uint8_t)((3u << 6) | 0x0Fu);
+		pkt[3] = seq;
+		pkt[4] = 0;
+		ble_link_wall_on_rx(pkt, 5);
+	}
+}
+
+static void send_usb_g64w(uint8_t slot, uint8_t seq, uint8_t flags, const uint8_t px[GS64_FRAME_BYTES])
+{
+	uint8_t pkt[GS64_WALL_PACKET_SIZE];
+	memcpy(pkt, GS64_WALL_MAGIC, 4);
+	pkt[4] = slot;
+	pkt[5] = seq;
+	pkt[6] = flags;
+	memcpy(pkt + 7, px, GS64_FRAME_BYTES);
+	for (int at = 0; at < (int)sizeof(pkt); at += 64) {
+		int chunk = (int)sizeof(pkt) - at < 64 ? (int)sizeof(pkt) - at : 64;
+		check(legacy_usb_rx(pkt + at, chunk) == 0, "G64W USB chunk accepted");
+	}
+}
+
+static void wall_mode(void)
+{
+	uint8_t px1[GS64_FRAME_BYTES], px2[GS64_FRAME_BYTES], px0[GS64_FRAME_BYTES];
+	pack_wall_6bpp(px0, 1);
+	pack_wall_6bpp(px1, 5);
+	pack_wall_6bpp(px2, 9);
+
+	start();
+	open_entry(ENTRY_GAMES);
+	for (int i = 0; i < 3; i++)
+		press(&key2, TAP);
+	press(&key2, HOLD);
+	run(60);
+	check(mode == GAME && ble_link_active() == BLELINK_WALL, "WALL mode starts");
+	check(ble_link_wall_slot() == 1 && seen.wall_rf_active && !seen.wall_rf_is_tx,
+	      "WALL RX defaults to slot #2 (index 1)");
+
+	// Button-driven slot selection: KEY1 increments, KEY2 decrements
+	press(&key1, TAP);
+	check(ble_link_wall_slot() == 2, "KEY1 increments WALL slot to #3");
+	press(&key2, TAP);
+	check(ble_link_wall_slot() == 1, "KEY2 decrements WALL slot back to #2");
+
+	// Wait out HUD overlay timer (~2 s) so incoming frame is unobstructed
+	run(2500);
+
+	// Receive complete 3-chunk RF frame + COMMIT for slot 1
+	inject_wall_rf(1, 10, px1, true);
+	run(40);
+	check(shows_wall_seed(5), "WALL RX displays exact 64-level frame for its slot");
+
+	// Receive complete frame for a DIFFERENT slot (2): must not overwrite slot 1
+	inject_wall_rf(2, 11, px2, true);
+	run(40);
+	check(shows_wall_seed(5), "WALL RX ignores frames addressed to other slots");
+
+	// Exit WALL mode cleanly
+	press(&key2, HOLD);
+	check(mode == MENU && ble_link_active() == BLELINK_NONE && !seen.wall_rf_active,
+	      "holding KEY2 exits WALL mode and stops RF");
+
+	// USB TX bridge: G64W for slot 2, slot 1, then slot 0 + COMMIT
+	seen.wall_tx_count = 0;
+	seen.wall_commit_count = 0;
+	send_usb_g64w(2, 42, 0, px2);
+	run(30);
+	send_usb_g64w(1, 42, 0, px1);
+	run(30);
+	send_usb_g64w(0, 42, GS64_WALL_FLAG_COMMIT, px0);
+	run(40);
+	check(mode == NORMAL && seen.wall_rf_active && seen.wall_rf_is_tx,
+	      "G64W switches USB badge into WALL TX bridge mode");
+	check(seen.wall_tx_count == 2 && seen.wall_commit_count == 1,
+	      "G64W transmits 2 RF badges and 1 commit packet");
+	check(seen.wall_last_slot == 1 && seen.wall_last_seq == 42 && seen.wall_commit_seq == 42,
+	      "G64W RF TX preserves slot and sequence");
+	check(memcmp(seen.wall_last_px, px1, GS64_FRAME_BYTES) == 0,
+	      "G64W RF TX payload matches slot 1 pixels");
+	check(shows_wall_seed(1), "USB badge #1 displays slot 0 pixels");
+}
+
 static void without_key1(void)
 {
 	run(4000);
@@ -1555,6 +1679,7 @@ const struct test tests[] = {
 	{ "grayscale_vsync_and_live", grayscale_vsync_and_live },
 	{ "ble_link", ble_link_modes },
 	{ "ble_link_optical", ble_link_optical },
+	{ "wall_mode", wall_mode },
 	{ "charging_screen", charging_screen },
 	{ "without_key1", without_key1 },
 	{ 0 },

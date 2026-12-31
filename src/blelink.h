@@ -7,8 +7,10 @@
 #define BLELINK_ARC       (1)
 #define BLELINK_KOI       (2)
 #define BLELINK_OPTICAL   (3)
+#define BLELINK_WALL      (4)
 
-#define BLELINK_MAX_PEERS (7) /* up to 8 badges total (88x44 virtual pond) */
+#define BLELINK_MAX_PEERS      (7) /* up to 8 badges total (88x44 virtual pond) */
+#define BLELINK_WALL_MAX_SLOTS (8) /* up to 8 wall positions (#1..#8) */
 
 #define OPT_FLAG_IS_SCANNER  (1u << 0)
 #define OPT_FLAG_CAL_ACTIVE  (1u << 1)
@@ -47,10 +49,12 @@ uint8_t ble_link_active(void);
 /* Callback wired to ble_link_radio_init() (also called directly by simulator). */
 void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
                     const uint8_t *payload, uint8_t len);
+void ble_link_wall_on_rx(const uint8_t *payload, uint8_t len);
 
 /* Inspection helpers (used by simulator tests). */
 uint8_t ble_link_unit_count(void);
 uint8_t ble_link_my_slot(void);
+uint8_t ble_link_wall_slot(void);
 int8_t  ble_link_rssi_dbm(void);
 void    ble_link_arc_range(int8_t *rmin, int8_t *rmax, uint8_t *prox);
 uint8_t ble_link_id_overlay_active(void);

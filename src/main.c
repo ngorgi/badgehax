@@ -101,6 +101,8 @@ volatile uint8_t fb_grayscale = 0;
 volatile uint8_t gs_vsync_pending = 0;
 static uint32_t grey_pin[GREY_PINS][2], grey_mask[2];
 static volatile uint8_t gs_live_mode = 0;
+static uint8_t wall_tx_radio_on = 0;
+static uint8_t gs_live_was_wall = 0;
 static volatile int8_t gs_notify_status = 0;
 static volatile uint8_t gs_decay_pending = 0;
 static volatile uint8_t gs_decay_flags = 0;
@@ -346,7 +348,12 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	}
 
 	if (events & GS_LIVE_UNPACK) {
+		gs_live_was_wall = 0;
 		gs_live_process_pending();
+		if (!gs_live_was_wall && wall_tx_radio_on) {
+			ble_rf_wall_stop();
+			wall_tx_radio_on = 0;
+		}
 		fb_grayscale = 1;
 		return events ^ GS_LIVE_UNPACK;
 	}
@@ -442,6 +449,10 @@ static void menu_idle_start()
 static void games_stop()
 {
 	ble_link_stop();
+	if (wall_tx_radio_on) {
+		ble_rf_wall_stop();
+		wall_tx_radio_on = 0;
+	}
 }
 
 static void start_ble_animation()
@@ -484,6 +495,10 @@ static void stop_all_animation()
 	tmos_stop_task(common_taskid, GS_LIVE_UNPACK);
 	gs_live_discard_pending();
 	gs_anim_stop();
+	if (wall_tx_radio_on) {
+		ble_rf_wall_stop();
+		wall_tx_radio_on = 0;
+	}
 	gs_vsync_pending = 0;
 	gs_live_mode = 0;
 	fb_grayscale = 0;
@@ -741,14 +756,14 @@ static void enter_security_submenu()
     disp_security_submenu();
 }
 
-// Games submenu: 0 = Arc, 1 = Koi Pond, 2 = Optical
-#define GAMES_COUNT 3
+// Games submenu: 0 = Arc, 1 = Koi Pond, 2 = Optical, 3 = Wall
+#define GAMES_COUNT 4
 static int games_submenu_sel = 0;
 
 static void disp_games_submenu(void)
 {
     memset(fb, 0, sizeof(fb));
-    static const char *labels[] = { "ARC", "KOI POND", "OPTICAL" };
+    static const char *labels[] = { "ARC", "KOI POND", "OPTICAL", "WALL" };
 
     int page  = games_submenu_sel / 2;
     int item0 = page * 2;
@@ -790,6 +805,9 @@ static void games_submenu_select(void)
             break;
         case 2:
             ble_link_start(BLELINK_OPTICAL);
+            break;
+        case 3:
+            ble_link_start(BLELINK_WALL);
             break;
     }
 }
@@ -1049,6 +1067,24 @@ void gs_commit_levels64(const uint8_t *levels)
 		dst[i] = (uint8_t)(levels[i] & 0x3Fu);
 	if (fb_grayscale)
 		gs_vsync_pending = 1;
+}
+
+void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, const uint8_t *px363)
+{
+	gs_live_was_wall = 1;
+	if (slot == 0) {
+		gs_commit_packed64_frame(px363);
+		if ((flags & GS64_WALL_FLAG_COMMIT) && wall_tx_radio_on)
+			ble_rf_wall_tx_commit(seq);
+	} else if (slot < BLELINK_WALL_MAX_SLOTS) {
+		if (!wall_tx_radio_on) {
+			ble_rf_wall_start(1);
+			wall_tx_radio_on = 1;
+		}
+		ble_rf_wall_tx_frame(slot, seq, px363);
+		if (flags & GS64_WALL_FLAG_COMMIT)
+			ble_rf_wall_tx_commit(seq);
+	}
 }
 
 void gs_live_frame_received(void)

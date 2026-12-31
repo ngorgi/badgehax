@@ -27,6 +27,8 @@ MAGIC = b"G16A"
 LIVE_MAGIC = b"G16F"
 MAGIC_64 = b"G64A"
 LIVE_MAGIC_64 = b"G64F"
+WALL_MAGIC_64 = b"G64W"
+WALL_FLAG_COMMIT = 0x01
 LEVELS_64 = 64
 MAX_LEVEL_64 = LEVELS_64 - 1         # 63
 VERSION = 1
@@ -204,6 +206,12 @@ def pack_live_frame(levels: list[int]) -> bytes:
 def pack_live_frame_64(levels: list[int]) -> bytes:
     """Pack 44x11 6-bit levels into a 367-byte RAM-only G64F live packet."""
     return LIVE_MAGIC_64 + pack_pixels_64(levels)
+
+
+def pack_wall_frame_64(slot: int, seq: int, levels: list[int], commit: bool = False) -> bytes:
+    """Pack 44x11 6-bit levels into a 370-byte G64W multi-badge wall packet."""
+    flags = WALL_FLAG_COMMIT if commit else 0
+    return struct.pack("<4sBBB", WALL_MAGIC_64, slot & 0x0F, seq & 0xFF, flags) + pack_pixels_64(levels)
 
 
 def detect_gif_is64(path: Path) -> bool:
@@ -420,6 +428,12 @@ def parse_args() -> argparse.Namespace:
         default="/dev/video0",
         help="V4L2 webcam device path for --webcam (default: /dev/video0)",
     )
+    p.add_argument(
+        "--badges",
+        type=int,
+        default=1,
+        help="Number of stacked badges for --webcam/--video wall mode (1..8, default: 1)",
+    )
     p.add_argument("--port", default=None, help="Serial port (default: auto-detect 0416:5020)")
     p.add_argument(
         "--stream",
@@ -489,6 +503,7 @@ def main() -> int:
             gamma=args.gamma,
             invert=args.invert,
             fps=args.fps if args.fps is not None else 30.0,
+            badges=max(1, min(8, args.badges)),
         )
 
     if args.dither is None:

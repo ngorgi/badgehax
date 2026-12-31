@@ -36,6 +36,14 @@ extern struct seen {
 	bool advertising;
 	bool ble_link_active;
 	bool ble_rf_active;
+	bool wall_rf_active;
+	bool wall_rf_is_tx;
+	int  wall_tx_count;
+	uint8_t wall_last_slot;
+	uint8_t wall_last_seq;
+	uint8_t wall_last_px[363];
+	int  wall_commit_count;
+	uint8_t wall_commit_seq;
 	uint8_t ble_link_adv[24];
 	uint8_t ble_link_adv_len;
 	int answer;          // to the last command, -1 for none

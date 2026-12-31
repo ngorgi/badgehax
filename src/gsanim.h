@@ -22,6 +22,10 @@
 #define GS64_FRAME_BYTES      (LED_COLS * LED_ROWS * 6 / 8) /* 363 bytes, 6bpp packed */
 #define GS64_FRAME_RECORD     (2 + GS64_FRAME_BYTES)        /* 2-byte LE delay_ms + pixels */
 #define GS64_LIVE_PACKET_SIZE (4 + GS64_FRAME_BYTES)        /* "G64F" + 363-byte 6bpp frame */
+#define GS64_WALL_MAGIC       "G64W"
+#define GS64_WALL_HDR_BYTES   (7)                           /* "G64W" + slot + seq + flags */
+#define GS64_WALL_PACKET_SIZE (GS64_WALL_HDR_BYTES + GS64_FRAME_BYTES) /* 370 bytes */
+#define GS64_WALL_FLAG_COMMIT (1u << 0)
 #define GS_FLASH_MAX_BYTES  (0x7C00)                      /* strictly below offlog @ 0x7C00 */
 #define GS_MAX_FRAMES       ((GS_FLASH_MAX_BYTES - sizeof(gs_anim_hdr_t)) / GS_FRAME_RECORD)
 #define GS64_MAX_FRAMES     ((GS_FLASH_MAX_BYTES - sizeof(gs_anim_hdr_t)) / GS64_FRAME_RECORD)
@@ -66,6 +70,7 @@ void gs_live_discard_pending(void);
 void gs_commit_packed_frame(const uint8_t *px);   /* 242-byte 4bpp */
 void gs_commit_packed64_frame(const uint8_t *px); /* 363-byte 6bpp */
 void gs_commit_levels64(const uint8_t *levels);   /* 484-byte raw 0..63 */
+void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, const uint8_t *px363);
 
 /* Implemented in main.c: schedules software jump to USB ISP bootloader. */
 void gs_request_bootloader(void);

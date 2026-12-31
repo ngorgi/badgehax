@@ -429,6 +429,32 @@ void ble_rf_link_update(const uint8_t *payload, uint8_t len)
 	seen.ble_link_adv_len = len;
 }
 void ble_rf_link_stop(void) { seen.ble_rf_active = false; }
+void ble_rf_wall_init(void (*cb)(const uint8_t *, uint8_t)) { (void)cb; }
+void ble_rf_wall_start(uint8_t is_tx)
+{
+	seen.ble_link_active = false;
+	seen.ble_rf_active = false;
+	seen.wall_rf_active = true;
+	seen.wall_rf_is_tx = is_tx != 0;
+}
+void ble_rf_wall_stop(void) { seen.wall_rf_active = false; seen.wall_rf_is_tx = false; }
+void ble_rf_wall_tx_frame(uint8_t slot, uint8_t seq, const uint8_t *px363)
+{
+	if (!seen.wall_rf_active || !seen.wall_rf_is_tx || !px363)
+		return;
+	seen.wall_tx_count++;
+	seen.wall_last_slot = slot;
+	seen.wall_last_seq = seq;
+	memcpy(seen.wall_last_px, px363, 363);
+}
+void ble_rf_wall_tx_commit(uint8_t seq)
+{
+	if (!seen.wall_rf_active || !seen.wall_rf_is_tx)
+		return;
+	seen.wall_commit_count++;
+	seen.wall_commit_seq = seq;
+}
+uint8_t ble_rf_wall_tx_busy(void) { return 0; }
 void ble_link_radio_stats(uint32_t *all_rx, uint32_t *bl_rx, uint8_t *disc_rc, uint8_t *adv_rc)
 {
 	if (all_rx) *all_rx = 0;

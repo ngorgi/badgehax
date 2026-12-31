@@ -44,7 +44,11 @@ static uint8 advertData[] = {
 static peripheralConnItem_t conn_list;
 static uint8_t ble_adv_allowed = 0;
 static uint8_t link_scanning = 0;
-static uint8_t rf_active = 0;
+#define RF_MODE_OFF     (0)
+#define RF_MODE_LINK    (1)
+#define RF_MODE_WALL_RX (2)
+#define RF_MODE_WALL_TX (3)
+static uint8_t rf_mode = RF_MODE_OFF;
 
 static void initConn(peripheralConnItem_t *conn)
 {
@@ -181,8 +185,10 @@ static uint16 peripheral_task(uint8 task_id, uint16 events)
 
 void ble_enable_advertise()
 {
-	if (rf_active)
+	if (rf_mode == RF_MODE_LINK)
 		ble_rf_link_stop();
+	else if (rf_mode >= RF_MODE_WALL_RX)
+		ble_rf_wall_stop();
 	ble_adv_allowed = 1;
 	enable_advertising(TRUE);
 }
@@ -328,16 +334,89 @@ static gapCentralRoleCB_t link_central_cbs = {
 	NULL,
 };
 
-#define RF_EVT_RX  (1 << 0)
-#define RF_EVT_TX  (1 << 1)
+#define RF_EVT_RX        (1 << 0)
+#define RF_EVT_TX        (1 << 1)
+#define RF_EVT_WALL_NEXT (1 << 2)
 
-static uint8_t rf_tx_buf[32];
+#define WALL_RF_CHANNEL     (19)          /* 2444 MHz fixed channel (isolated from ARC ch 17) */
+#define WALL_RF_ACCESS_ADDR (0x5246574Cu) /* "RFWL" */
+#define WALL_RF_CHUNK_BYTES (121)
+#define WALL_RF_HDR_BYTES   (5)
+#define WALL_RF_DATA_LEN    (WALL_RF_HDR_BYTES + WALL_RF_CHUNK_BYTES) /* 126 B */
+#define WALL_RF_FRAME_BYTES (WALL_RF_CHUNK_BYTES * 3)                 /* 363 B */
+
+static uint8_t rf_tx_buf[128];
 static uint8_t rf_tx_len = 0;
+static ble_wall_rx_cb_t wall_rx_cb = NULL;
+static uint8_t wall_tx_px[WALL_RF_FRAME_BYTES];
+static uint8_t wall_tx_slot = 0;
+static uint8_t wall_tx_seq = 0;
+static uint8_t wall_tx_chunk = 3;
+static uint8_t wall_tx_busy = 0;
+static uint8_t wall_commit_pending = 0;
+static uint8_t wall_commit_seq = 0;
+
+static void wall_send_chunk(uint8_t chunk)
+{
+	rf_tx_buf[0] = 'W';
+	rf_tx_buf[1] = 'L';
+	rf_tx_buf[2] = (uint8_t)(((uint8_t)(chunk & 0x03u) << 6) | (wall_tx_slot & 0x0Fu));
+	rf_tx_buf[3] = wall_tx_seq;
+	rf_tx_buf[4] = 0;
+	tmos_memcpy(rf_tx_buf + WALL_RF_HDR_BYTES,
+	            wall_tx_px + (uint16_t)chunk * WALL_RF_CHUNK_BYTES,
+	            WALL_RF_CHUNK_BYTES);
+	RF_Shut();
+	link_last_adv_rc = RF_Tx(rf_tx_buf, WALL_RF_DATA_LEN, 0xAA, 0xFF);
+	if (link_last_adv_rc != 0) {
+		wall_tx_chunk = 3;
+		wall_tx_busy = 0;
+	}
+}
+
+static void wall_send_commit_now(uint8_t seq)
+{
+	rf_tx_buf[0] = 'W';
+	rf_tx_buf[1] = 'L';
+	rf_tx_buf[2] = (uint8_t)((3u << 6) | 0x0Fu);
+	rf_tx_buf[3] = seq;
+	rf_tx_buf[4] = 0;
+	RF_Shut();
+	link_last_adv_rc = RF_Tx(rf_tx_buf, WALL_RF_HDR_BYTES, 0xAA, 0xFF);
+	if (link_last_adv_rc != 0)
+		wall_tx_busy = 0;
+}
 
 static void rf_status_cb(uint8_t sta, uint8_t rsr, uint8_t *rxBuf)
 {
-	if (!rf_active)
+	if (rf_mode == RF_MODE_OFF)
 		return;
+
+	if (rf_mode == RF_MODE_WALL_RX) {
+		if (sta == RX_MODE_RX_DATA) {
+			link_rx_all_cnt++;
+			if ((rsr & 0x03) == 0 && rxBuf != NULL) {
+				uint8_t plen = rxBuf[1];
+				if (plen >= WALL_RF_HDR_BYTES && rxBuf[2] == 'W' && rxBuf[3] == 'L') {
+					link_rx_bl_cnt++;
+					if (wall_rx_cb)
+						wall_rx_cb(rxBuf + 2, plen);
+				}
+			}
+			tmos_set_event(link_central_taskid, RF_EVT_RX);
+		}
+		return;
+	}
+
+	if (rf_mode == RF_MODE_WALL_TX) {
+		if (sta == TX_MODE_TX_FINISH || sta == TX_MODE_TX_FAIL) {
+			if (wall_tx_chunk < 3 || wall_commit_pending)
+				tmos_start_task(link_central_taskid, RF_EVT_WALL_NEXT, 1);
+			else
+				wall_tx_busy = 0;
+		}
+		return;
+	}
 
 	if (sta == RX_MODE_RX_DATA) {
 		link_rx_all_cnt++;
@@ -366,7 +445,7 @@ static uint16 link_central_task(uint8 task_id, uint16 events)
 		return events ^ SYS_EVENT_MSG;
 	}
 	if (events & RF_EVT_RX) {
-		if (rf_active) {
+		if (rf_mode == RF_MODE_LINK || rf_mode == RF_MODE_WALL_RX) {
 			RF_Shut();
 			link_last_disc_rc = RF_Rx(NULL, 0, 0xFF, 0xFF);
 			if (link_last_disc_rc != 0)
@@ -375,7 +454,7 @@ static uint16 link_central_task(uint8 task_id, uint16 events)
 		return events ^ RF_EVT_RX;
 	}
 	if (events & RF_EVT_TX) {
-		if (rf_active) {
+		if (rf_mode == RF_MODE_LINK) {
 			RF_Shut();
 			link_last_adv_rc = RF_Tx(rf_tx_buf, rf_tx_len, 0xAA, 0xFF);
 			if (link_last_adv_rc != 0)
@@ -383,6 +462,20 @@ static uint16 link_central_task(uint8 task_id, uint16 events)
 			tmos_start_task(link_central_taskid, RF_EVT_TX, 40 + (tmos_rand() & 0x1F));
 		}
 		return events ^ RF_EVT_TX;
+	}
+	if (events & RF_EVT_WALL_NEXT) {
+		if (rf_mode == RF_MODE_WALL_TX) {
+			if (wall_tx_chunk < 3) {
+				wall_send_chunk(wall_tx_chunk++);
+			} else if (wall_commit_pending) {
+				wall_commit_pending = 0;
+				wall_tx_chunk = 3;
+				wall_send_commit_now(wall_commit_seq);
+			} else {
+				wall_tx_busy = 0;
+			}
+		}
+		return events ^ RF_EVT_WALL_NEXT;
 	}
 	return 0;
 }
@@ -420,8 +513,10 @@ void ble_link_radio_start(const uint8_t *payload, uint8_t len)
 {
 	uint8 en = TRUE;
 
-	if (rf_active)
+	if (rf_mode == RF_MODE_LINK)
 		ble_rf_link_stop();
+	else if (rf_mode >= RF_MODE_WALL_RX)
+		ble_rf_wall_stop();
 
 	link_rx_all_cnt = 0;
 	link_rx_bl_cnt = 0;
@@ -460,6 +555,9 @@ void ble_rf_link_start(const uint8_t *payload, uint8_t len)
 	if (len > (uint8_t)(sizeof(rf_tx_buf) - 6))
 		len = (uint8_t)(sizeof(rf_tx_buf) - 6);
 
+	if (rf_mode >= RF_MODE_WALL_RX)
+		ble_rf_wall_stop();
+
 	link_scanning = 0;
 	GAPRole_CentralCancelDiscovery();
 	enable_advertising(FALSE);
@@ -485,7 +583,7 @@ void ble_rf_link_start(const uint8_t *payload, uint8_t len)
 	RF_Shut();
 	link_last_adv_rc = RF_Config(&rf_cfg);
 	link_last_disc_rc = 0xFF;
-	rf_active = 1;
+	rf_mode = RF_MODE_LINK;
 
 	if (link_central_taskid != INVALID_TASK_ID) {
 		tmos_set_event(link_central_taskid, RF_EVT_RX);
@@ -495,24 +593,118 @@ void ble_rf_link_start(const uint8_t *payload, uint8_t len)
 
 void ble_rf_link_update(const uint8_t *payload, uint8_t len)
 {
-	if (!rf_active)
+	if (rf_mode != RF_MODE_LINK)
 		return;
-	if (len > (uint8_t)(sizeof(rf_tx_buf) - 6))
-		len = (uint8_t)(sizeof(rf_tx_buf) - 6);
+	if (len > (uint8_t)(32 - 6))
+		len = (uint8_t)(32 - 6);
 	tmos_memcpy(rf_tx_buf + 6, payload, len);
 	rf_tx_len = (uint8_t)(6 + len);
 }
 
 void ble_rf_link_stop(void)
 {
-	if (!rf_active)
+	if (rf_mode != RF_MODE_LINK)
 		return;
-	rf_active = 0;
+	rf_mode = RF_MODE_OFF;
 	if (link_central_taskid != INVALID_TASK_ID) {
 		tmos_stop_task(link_central_taskid, RF_EVT_RX);
 		tmos_stop_task(link_central_taskid, RF_EVT_TX);
 	}
 	RF_Shut();
+}
+
+void ble_rf_wall_init(ble_wall_rx_cb_t cb)
+{
+	wall_rx_cb = cb;
+}
+
+void ble_rf_wall_start(uint8_t is_tx)
+{
+	rfConfig_t rf_cfg;
+
+	if (rf_mode == RF_MODE_LINK)
+		ble_rf_link_stop();
+	else if (rf_mode >= RF_MODE_WALL_RX)
+		ble_rf_wall_stop();
+
+	link_scanning = 0;
+	GAPRole_CentralCancelDiscovery();
+	enable_advertising(FALSE);
+	if (conn_list.connHandle != GAP_CONNHANDLE_INIT)
+		GAPRole_TerminateLink(conn_list.connHandle);
+
+	link_rx_all_cnt = 0;
+	link_rx_bl_cnt = 0;
+	wall_tx_chunk = 3;
+	wall_tx_busy = 0;
+	wall_commit_pending = 0;
+
+	tmos_memset(&rf_cfg, 0, sizeof(rf_cfg));
+	rf_cfg.LLEMode = LLE_MODE_BASIC | LLE_WHITENING_ON | LLE_MODE_PHY_2M;
+	rf_cfg.Channel = WALL_RF_CHANNEL;
+	rf_cfg.accessAddress = WALL_RF_ACCESS_ADDR;
+	rf_cfg.CRCInit = 0x555555u;
+	rf_cfg.rfStatusCB = rf_status_cb;
+	rf_cfg.RxMaxlen = 128;
+	rf_cfg.TxMaxlen = 128;
+
+	RF_Shut();
+	link_last_adv_rc = RF_Config(&rf_cfg);
+	link_last_disc_rc = 0xFF;
+	rf_mode = is_tx ? RF_MODE_WALL_TX : RF_MODE_WALL_RX;
+
+	if (!is_tx && link_central_taskid != INVALID_TASK_ID)
+		tmos_set_event(link_central_taskid, RF_EVT_RX);
+}
+
+void ble_rf_wall_stop(void)
+{
+	if (rf_mode < RF_MODE_WALL_RX)
+		return;
+	rf_mode = RF_MODE_OFF;
+	wall_tx_chunk = 3;
+	wall_tx_busy = 0;
+	wall_commit_pending = 0;
+	if (link_central_taskid != INVALID_TASK_ID) {
+		tmos_stop_task(link_central_taskid, RF_EVT_RX);
+		tmos_stop_task(link_central_taskid, RF_EVT_TX);
+		tmos_stop_task(link_central_taskid, RF_EVT_WALL_NEXT);
+	}
+	RF_Shut();
+}
+
+void ble_rf_wall_tx_frame(uint8_t slot, uint8_t seq, const uint8_t *px363)
+{
+	if (rf_mode != RF_MODE_WALL_TX || !px363)
+		return;
+	tmos_memcpy(wall_tx_px, px363, WALL_RF_FRAME_BYTES);
+	wall_tx_slot = (uint8_t)(slot & 0x0Fu);
+	wall_tx_seq = seq;
+	wall_tx_chunk = 1;
+	wall_tx_busy = 1;
+	wall_commit_pending = 0;
+	if (link_central_taskid != INVALID_TASK_ID)
+		tmos_stop_task(link_central_taskid, RF_EVT_WALL_NEXT);
+	wall_send_chunk(0);
+}
+
+void ble_rf_wall_tx_commit(uint8_t seq)
+{
+	if (rf_mode != RF_MODE_WALL_TX)
+		return;
+	if (wall_tx_busy) {
+		wall_commit_seq = seq;
+		wall_commit_pending = 1;
+		return;
+	}
+	wall_tx_busy = 1;
+	wall_tx_chunk = 3;
+	wall_send_commit_now(seq);
+}
+
+uint8_t ble_rf_wall_tx_busy(void)
+{
+	return wall_tx_busy;
 }
 
 void ble_link_radio_stats(uint32_t *all_rx, uint32_t *bl_rx, uint8_t *disc_rc, uint8_t *adv_rc)

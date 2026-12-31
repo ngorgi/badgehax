@@ -36,6 +36,13 @@ import send_gif  # noqa: E402
 COLS = send_gif.COLS  # 44
 ROWS = send_gif.ROWS  # 11
 ASPECT = COLS / ROWS  # 4.0
+BEZEL_GAP_PX = 3
+
+
+def wall_total_rows(badges: int, bezel_gap: bool = True) -> int:
+    n = max(1, min(8, int(badges)))
+    gap = BEZEL_GAP_PX if bezel_gap else 0
+    return n * ROWS + (n - 1) * gap
 
 CAM_W = 640
 CAM_H = 360
@@ -66,20 +73,20 @@ except AttributeError:
     RESAMPLE = Image.LANCZOS
 
 # 64-level LED matrix color palette (0..63) matching red SMD badge LEDs
-def _build_led_colors() -> dict[int, str]:
+def _build_led_rgb_lut() -> np.ndarray:
     r0, g0, b0 = 0x1A, 0x08, 0x08
     r1, g1, b1 = 0xFF, 0x4B, 0x3A
-    colors: dict[int, str] = {}
+    lut = np.zeros((64, 3), dtype=np.uint8)
     for i in range(64):
         t = i / 63.0
-        r = round(r0 + (r1 - r0) * t)
-        g = round(g0 + (g1 - g0) * t)
-        b = round(b0 + (b1 - b0) * t)
-        colors[i] = f"#{r:02x}{g:02x}{b:02x}"
-    return colors
+        lut[i, 0] = round(r0 + (r1 - r0) * t)
+        lut[i, 1] = round(g0 + (g1 - g0) * t)
+        lut[i, 2] = round(b0 + (b1 - b0) * t)
+    return lut
 
 
-LED_COLORS = _build_led_colors()
+LED_RGB_LUT = _build_led_rgb_lut()
+LED_COLORS = {i: f"#{LED_RGB_LUT[i, 0]:02x}{LED_RGB_LUT[i, 1]:02x}{LED_RGB_LUT[i, 2]:02x}" for i in range(64)}
 
 DEFAULT_BBOX = (0.05, 0.225, 0.95, 0.775)  # centered 4:1 box on 16:9 frame
 
@@ -88,6 +95,7 @@ def clamp_bbox(
     bbox: tuple[float, float, float, float],
     lock_aspect: bool,
     frame_aspect: float = CAM_W / CAM_H,
+    target_aspect: float = ASPECT,
 ) -> tuple[float, float, float, float]:
     """Clamp normalized (x0, y0, x1, y1) inside [0, 1] and enforce min size."""
     x0, y0, x1, y1 = bbox
@@ -97,30 +105,37 @@ def clamp_bbox(
         y0, y1 = y1, y0
 
     min_w = 0.08
-    min_h = min_w * frame_aspect / ASPECT if lock_aspect else 0.08
+    min_h = min_w * frame_aspect / target_aspect if lock_aspect else 0.08
     w = max(min_w, min(1.0, x1 - x0))
     h = max(min_h, min(1.0, y1 - y0))
 
     if lock_aspect:
-        target_h = w * frame_aspect / ASPECT
+        target_h = w * frame_aspect / target_aspect
         if target_h <= 1.0:
             h = target_h
         else:
             h = 1.0
-            w = h * ASPECT / frame_aspect
+            w = h * target_aspect / frame_aspect
 
     x0 = max(0.0, min(1.0 - w, x0))
     y0 = max(0.0, min(1.0 - h, y0))
     return (x0, y0, x0 + w, y0 + h)
 
 
-def centered_4_1_bbox(frame_aspect: float = CAM_W / CAM_H) -> tuple[float, float, float, float]:
+def centered_bbox(
+    target_aspect: float = ASPECT,
+    frame_aspect: float = CAM_W / CAM_H,
+) -> tuple[float, float, float, float]:
     w = 0.90
-    h = w * frame_aspect / ASPECT
+    h = w * frame_aspect / target_aspect
     if h > 0.90:
         h = 0.90
-        w = h * ASPECT / frame_aspect
+        w = h * target_aspect / frame_aspect
     return ((1.0 - w) / 2.0, (1.0 - h) / 2.0, (1.0 + w) / 2.0, (1.0 + h) / 2.0)
+
+
+def centered_4_1_bbox(frame_aspect: float = CAM_W / CAM_H) -> tuple[float, float, float, float]:
+    return centered_bbox(ASPECT, frame_aspect)
 
 
 def _nearest_index(val: float, palette: np.ndarray) -> int:
@@ -151,50 +166,53 @@ def _quantize_dither(arr: np.ndarray, dither: str, levels_mode: str) -> np.ndarr
         return level_map[idx]
 
     if dither == "bayer":
-        dithered = arr + BAYER_TILE * spread
+        h_a, w_a = arr.shape
+        tile = np.tile(BAYER_4X4, ((h_a + 3) // 4, (w_a + 3) // 4))[:h_a, :w_a]
+        dithered = arr + tile * spread
         idx = np.argmin(np.abs(dithered[:, :, None] - palette[None, None, :]), axis=2)
         return level_map[idx]
 
+    h_a, w_a = arr.shape
     buf = arr.astype(np.float32, copy=True)
-    out = np.zeros((ROWS, COLS), dtype=np.uint8)
+    out = np.zeros((h_a, w_a), dtype=np.uint8)
 
     if dither == "floyd":
-        for y in range(ROWS):
-            for x in range(COLS):
+        for y in range(h_a):
+            for x in range(w_a):
                 old = float(buf[y, x])
                 pi = _nearest_index(old, palette)
                 new = float(palette[pi])
                 out[y, x] = level_map[pi]
                 err = old - new
-                if x + 1 < COLS:
+                if x + 1 < w_a:
                     buf[y, x + 1] += err * (7.0 / 16.0)
-                if y + 1 < ROWS:
+                if y + 1 < h_a:
                     if x > 0:
                         buf[y + 1, x - 1] += err * (3.0 / 16.0)
                     buf[y + 1, x] += err * (5.0 / 16.0)
-                    if x + 1 < COLS:
+                    if x + 1 < w_a:
                         buf[y + 1, x + 1] += err * (1.0 / 16.0)
         return out
 
     # Atkinson dithering (6/8 error spread -> crisp, punchy contrast on tiny LED grids)
-    for y in range(ROWS):
-        for x in range(COLS):
+    for y in range(h_a):
+        for x in range(w_a):
             old = float(buf[y, x])
             pi = _nearest_index(old, palette)
             new = float(palette[pi])
             out[y, x] = level_map[pi]
             err = (old - new) * 0.125
-            if x + 1 < COLS:
+            if x + 1 < w_a:
                 buf[y, x + 1] += err
-            if x + 2 < COLS:
+            if x + 2 < w_a:
                 buf[y, x + 2] += err
-            if y + 1 < ROWS:
+            if y + 1 < h_a:
                 if x > 0:
                     buf[y + 1, x - 1] += err
                 buf[y + 1, x] += err
-                if x + 1 < COLS:
+                if x + 1 < w_a:
                     buf[y + 1, x + 1] += err
-            if y + 2 < ROWS:
+            if y + 2 < h_a:
                 buf[y + 2, x] += err
     return out
 
@@ -212,10 +230,15 @@ def _unsharp_3x3(arr: np.ndarray, amount: float) -> np.ndarray:
     return np.clip(arr + amount * (arr - blur), 0.0, 1.0)
 
 
-def process_frame(rgb: np.ndarray, params: dict[str, Any]) -> np.ndarray:
-    """Process an HxWx3 uint8 RGB frame into an 11x44 uint8 brightness grid."""
+def process_wall_frames(rgb: np.ndarray, params: dict[str, Any]) -> list[np.ndarray]:
+    """Process an HxWx3 uint8 RGB frame into N stacked 11x44 uint8 brightness grids."""
     if params.get("mirror", True):
         rgb = rgb[:, ::-1, :]
+
+    badges = max(1, min(8, int(params.get("badges", 1))))
+    bezel_gap = bool(params.get("bezel_gap", True))
+    gap = BEZEL_GAP_PX if (badges > 1 and bezel_gap) else 0
+    total_h = wall_total_rows(badges, bezel_gap)
 
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = params.get("bbox", DEFAULT_BBOX)
@@ -225,14 +248,14 @@ def process_frame(rgb: np.ndarray, params: dict[str, Any]) -> np.ndarray:
     py1 = max(py0 + 1, min(h, int(round(y1 * h))))
     crop = rgb[py0:py1, px0:px1, :]
 
-    # BT.601 luminance -> resize to 44x11 with Lanczos
+    # BT.601 luminance -> resize to full virtual wall (44 x total_h) with Lanczos
     gray = (
         0.299 * crop[:, :, 0].astype(np.float32)
         + 0.587 * crop[:, :, 1].astype(np.float32)
         + 0.114 * crop[:, :, 2].astype(np.float32)
     )
     img_l = Image.fromarray(np.clip(gray, 0, 255).astype(np.uint8), mode="L")
-    small = np.asarray(img_l.resize((COLS, ROWS), RESAMPLE), dtype=np.float32) / 255.0
+    small = np.asarray(img_l.resize((COLS, total_h), RESAMPLE), dtype=np.float32) / 255.0
 
     if params.get("auto_level", False):
         lo, hi = np.percentile(small, [2.0, 98.0])
@@ -256,8 +279,15 @@ def process_frame(rgb: np.ndarray, params: dict[str, Any]) -> np.ndarray:
         small = 1.0 - small
 
     dither = str(params.get("dither", "bayer"))
-    levels_mode = str(params.get("levels_mode", "4"))
-    return _quantize_dither(small, dither, levels_mode)
+    levels_mode = str(params.get("levels_mode", "64"))
+    full = _quantize_dither(small, dither, levels_mode)
+    stride = ROWS + gap
+    return [full[i * stride : i * stride + ROWS, :] for i in range(badges)]
+
+
+def process_frame(rgb: np.ndarray, params: dict[str, Any]) -> np.ndarray:
+    """Process an HxWx3 uint8 RGB frame into an 11x44 uint8 brightness grid."""
+    return process_wall_frames(rgb, {**params, "badges": 1})[0]
 
 
 class WebcamCapture:
@@ -694,7 +724,7 @@ def _fmt_time(seconds: float) -> str:
 
 
 class BadgeStreamer:
-    """Background USB CDC sender streaming 246-byte G16F packets."""
+    """Background USB CDC sender streaming G64F (1 badge) or G64W (multi-badge wall)."""
 
     def __init__(self, port: str | None = None):
         self.requested_port = port
@@ -704,7 +734,8 @@ class BadgeStreamer:
         self.target_fps = 30.0
         self.measured_fps = 0.0
         self.status_text = "Connecting..."
-        self._latest_levels: list[int] | None = None
+        self._latest_frames: list[list[int]] | None = None
+        self._wall_seq = 0
         self._lock = threading.Lock()
         self._ser_lock = threading.Lock()
         self._stop = threading.Event()
@@ -728,10 +759,13 @@ class BadgeStreamer:
     def request_reconnect(self) -> None:
         self._reconnect.set()
 
-    def submit_frame(self, grid: np.ndarray) -> None:
-        flat = [int(v) for v in grid.reshape(-1)]
+    def submit_wall_frames(self, grids: list[np.ndarray]) -> None:
+        frames = [[int(v) for v in g.reshape(-1)] for g in grids]
         with self._lock:
-            self._latest_levels = flat
+            self._latest_frames = frames
+
+    def submit_frame(self, grid: np.ndarray) -> None:
+        self.submit_wall_frames([grid])
 
     def request_snapshot(self, grid: np.ndarray) -> None:
         flat = [int(v) for v in grid.reshape(-1)]
@@ -851,20 +885,38 @@ class BadgeStreamer:
                 next_t = time.monotonic()
 
             with self._lock:
-                levels = self._latest_levels
-            if levels is None:
+                frames = self._latest_frames
+            if not frames:
                 time.sleep(0.02)
                 continue
 
-            pkt = send_gif.pack_live_frame_64(levels)
             try:
                 with self._ser_lock:
                     assert self._ser is not None
-                    for off in range(0, len(pkt), 64):
-                        self._ser.write(pkt[off : off + 64])
-                    self._ser.flush()
+                    if len(frames) == 1:
+                        pkt = send_gif.pack_live_frame_64(frames[0])
+                        for off in range(0, len(pkt), 64):
+                            self._ser.write(pkt[off : off + 64])
+                        self._ser.flush()
+                    else:
+                        seq = self._wall_seq
+                        self._wall_seq = (self._wall_seq + 1) & 0xFF
+                        # Send RF receivers (#N..#2) first, then USB badge (#1) with COMMIT
+                        for slot in range(len(frames) - 1, 0, -1):
+                            pkt = send_gif.pack_wall_frame_64(slot, seq, frames[slot], commit=False)
+                            for off in range(0, len(pkt), 64):
+                                self._ser.write(pkt[off : off + 64])
+                            self._ser.flush()
+                            time.sleep(0.004)
+                        pkt0 = send_gif.pack_wall_frame_64(0, seq, frames[0], commit=True)
+                        for off in range(0, len(pkt0), 64):
+                            self._ser.write(pkt0[off : off + 64])
+                        self._ser.flush()
                 sent_count += 1
-                self.status_text = f"Streaming: {self.active_port}"
+                if len(frames) > 1:
+                    self.status_text = f"Wall ×{len(frames)}: {self.active_port}"
+                else:
+                    self.status_text = f"Streaming: {self.active_port}"
             except Exception as exc:
                 self._close_serial()
                 self.measured_fps = 0.0
@@ -900,6 +952,7 @@ class WebcamApp:
         gamma: float = 1.0,
         invert: bool = False,
         fps: float = 30.0,
+        badges: int = 1,
         start_hardware: bool = True,
     ):
         self.root = root
@@ -909,19 +962,25 @@ class WebcamApp:
         self.camera = camera
         self.video_path: Path | None = Path(video) if video is not None else None
         self.start_hardware = start_hardware
-        self.bbox = DEFAULT_BBOX
         self.drag_mode: str | None = None
         self.drag_start: tuple[float, float] = (0.0, 0.0)
         self.drag_orig_bbox: tuple[float, float, float, float] = DEFAULT_BBOX
         self._cam_photo: ImageTk.PhotoImage | None = None
-        self._last_grid: np.ndarray = np.zeros((ROWS, COLS), dtype=np.uint8)
-        self._led_items: list[list[int]] = []
+        self._led_photo: ImageTk.PhotoImage | None = None
+        init_badges = max(1, min(8, int(badges)))
+        self._last_grids: list[np.ndarray] = [np.zeros((ROWS, COLS), dtype=np.uint8) for _ in range(init_badges)]
         self._seeking = False
         self._ignore_seek_cb = False
 
         # Tk variables
         self.var_stream = tk.BooleanVar(value=True)
         self.var_lock_aspect = tk.BooleanVar(value=True)
+        self.var_badges = tk.IntVar(value=init_badges)
+        self.var_bezel_gap = tk.BooleanVar(value=True)
+        self.bbox = centered_bbox(self._target_aspect())
+        self.var_lock_label = tk.StringVar(value="")
+        self.var_led_label = tk.StringVar(value="")
+        self._update_wall_labels()
         self.var_dither = tk.StringVar(value=dither if dither in ("none", "bayer", "floyd", "atkinson") else "bayer")
         self.var_levels = tk.StringVar(value="64")
         self.var_brightness = tk.DoubleVar(value=0.0)
@@ -956,6 +1015,23 @@ class WebcamApp:
             self.streamer.start()
 
         self._tick()
+
+    def _target_aspect(self) -> float:
+        return COLS / wall_total_rows(self.var_badges.get(), self.var_bezel_gap.get())
+
+    def _update_wall_labels(self) -> None:
+        n = max(1, min(8, int(self.var_badges.get())))
+        h = wall_total_rows(n, self.var_bezel_gap.get())
+        self.var_lock_label.set(f"Lock Aspect ({COLS}×{h})")
+        if n > 1:
+            self.var_led_label.set(f"Live {COLS}×{h} Wall Preview (#1 USB, #2..#{n} RF)")
+        else:
+            self.var_led_label.set(f"Live {COLS}×{ROWS} LED Matrix Preview (exact levels sent to badge)")
+
+    def _on_wall_change(self) -> None:
+        self._update_wall_labels()
+        if self.var_lock_aspect.get():
+            self.bbox = clamp_bbox(self.bbox, True, target_aspect=self._target_aspect())
 
     def _make_capture(self, video_path: Path | None) -> WebcamCapture | VideoFileCapture:
         if video_path is not None:
@@ -1117,7 +1193,7 @@ class WebcamApp:
 
         tk.Label(
             left,
-            text="Live 44×11 LED Matrix Preview (exact levels sent to badge)",
+            textvariable=self.var_led_label,
             bg=bg,
             fg=muted,
             font=("sans-serif", 9),
@@ -1128,17 +1204,6 @@ class WebcamApp:
             left, width=LED_W, height=LED_H, bg="#100606", highlightthickness=1, highlightbackground="#383842"
         )
         self.led_canvas.pack()
-        for y in range(ROWS):
-            row_ids = []
-            cy = LED_PAD + y * LED_PITCH + LED_PITCH // 2
-            for x in range(COLS):
-                cx = LED_PAD + x * LED_PITCH + LED_PITCH // 2
-                r = 5
-                item = self.led_canvas.create_oval(
-                    cx - r, cy - r, cx + r, cy + r, fill=LED_COLORS[0], outline=""
-                )
-                row_ids.append(item)
-            self._led_items.append(row_ids)
 
         # Right sidebar
         side = tk.Frame(main, bg=panel, padx=12, pady=10, width=280)
@@ -1243,12 +1308,46 @@ class WebcamApp:
             ]
         )
 
+        # Multi-badge RF Wall
+        section("MULTI-BADGE WALL")
+        wrow = tk.Frame(side, bg=panel)
+        wrow.pack(fill="x")
+        for n in (1, 2, 3, 4, 6):
+            tk.Radiobutton(
+                wrow,
+                text=f"{n}",
+                variable=self.var_badges,
+                value=n,
+                command=self._on_wall_change,
+                bg=panel,
+                fg=fg,
+                activebackground=panel,
+                activeforeground=fg,
+                selectcolor="#18181c",
+                highlightthickness=0,
+                font=("sans-serif", 9),
+            ).pack(side="left", padx=(0, 6))
+        check_row("Bezel Gap (3 px)", self.var_bezel_gap, self._on_wall_change)
+
         # Bounding box
         section("BOUNDING BOX")
-        check_row("Lock 4:1 Aspect (44×11)", self.var_lock_aspect, self._on_lock_toggle)
+        cb_lock = tk.Checkbutton(
+            side,
+            textvariable=self.var_lock_label,
+            variable=self.var_lock_aspect,
+            command=self._on_lock_toggle,
+            bg=panel,
+            fg=fg,
+            activebackground=panel,
+            activeforeground=fg,
+            selectcolor="#18181c",
+            highlightthickness=0,
+            anchor="w",
+        )
+        cb_lock.pack(fill="x")
         btn_row(
             [
-                ("Center 4:1 Box", self._on_center_box),
+                ("Center Box", self._on_center_box),
                 ("Full Frame", self._on_full_frame),
             ]
         )
@@ -1364,18 +1463,18 @@ class WebcamApp:
 
     def _on_lock_toggle(self) -> None:
         if self.var_lock_aspect.get():
-            self.bbox = clamp_bbox(self.bbox, True)
+            self.bbox = clamp_bbox(self.bbox, True, target_aspect=self._target_aspect())
 
     def _on_center_box(self) -> None:
-        self.bbox = centered_4_1_bbox()
+        self.bbox = centered_bbox(self._target_aspect())
 
     def _on_full_frame(self) -> None:
         self.var_lock_aspect.set(False)
         self.bbox = (0.0, 0.0, 1.0, 1.0)
 
     def _on_snapshot(self) -> None:
-        self.streamer.request_snapshot(self._last_grid)
-        self.var_toast.set("Saving snapshot to flash...")
+        self.streamer.request_snapshot(self._last_grids[0])
+        self.var_toast.set("Saving #1 snapshot to flash...")
 
     def _on_reset(self) -> None:
         self.var_brightness.set(0.0)
@@ -1388,8 +1487,10 @@ class WebcamApp:
         self.var_mirror.set(not self._is_video())
         self.var_autolevel.set(False)
         self.var_invert.set(False)
+        self.var_bezel_gap.set(True)
         self.var_lock_aspect.set(True)
-        self.bbox = centered_4_1_bbox()
+        self._update_wall_labels()
+        self.bbox = centered_bbox(self._target_aspect())
         self.var_toast.set("Controls reset")
 
     # --- Interactive bounding box mouse handlers ---
@@ -1439,18 +1540,19 @@ class WebcamApp:
             return
 
         if self.drag_mode == "draw":
-            self.bbox = clamp_bbox((sx, sy, nx, ny), lock)
+            self.bbox = clamp_bbox((sx, sy, nx, ny), lock, target_aspect=self._target_aspect())
             return
 
         # Corner resize: keep opposite corner anchored
+        ta = self._target_aspect()
         if self.drag_mode == "tl":
-            self.bbox = clamp_bbox((nx, ny, x1, y1), lock)
+            self.bbox = clamp_bbox((nx, ny, x1, y1), lock, target_aspect=ta)
         elif self.drag_mode == "tr":
-            self.bbox = clamp_bbox((x0, ny, nx, y1), lock)
+            self.bbox = clamp_bbox((x0, ny, nx, y1), lock, target_aspect=ta)
         elif self.drag_mode == "bl":
-            self.bbox = clamp_bbox((nx, y0, x1, ny), lock)
+            self.bbox = clamp_bbox((nx, y0, x1, ny), lock, target_aspect=ta)
         elif self.drag_mode == "br":
-            self.bbox = clamp_bbox((x0, y0, nx, ny), lock)
+            self.bbox = clamp_bbox((x0, y0, nx, ny), lock, target_aspect=ta)
 
     def _on_cam_up(self, _event: tk.Event[Any]) -> None:
         self.drag_mode = None
@@ -1469,6 +1571,8 @@ class WebcamApp:
             "invert": self.var_invert.get(),
             "dither": self.var_dither.get(),
             "levels_mode": self.var_levels.get(),
+            "badges": self.var_badges.get(),
+            "bezel_gap": self.var_bezel_gap.get(),
         }
 
     def _render_cam(self, rgb: np.ndarray, params: dict[str, Any]) -> None:
@@ -1483,6 +1587,19 @@ class WebcamApp:
         img = Image.fromarray(dimmed, mode="RGB")
 
         draw = ImageDraw.Draw(img)
+        badges = max(1, min(8, int(params.get("badges", 1))))
+        if badges > 1:
+            bezel_gap = bool(params.get("bezel_gap", True))
+            gap = BEZEL_GAP_PX if bezel_gap else 0
+            total_r = wall_total_rows(badges, bezel_gap)
+            bh = max(1, py1 - py0)
+            for i in range(badges):
+                ry0 = py0 + int(round((i * (ROWS + gap)) / total_r * bh))
+                ry1 = py0 + int(round((i * (ROWS + gap) + ROWS) / total_r * bh))
+                draw.rectangle([px0, ry0, max(px0 + 1, px1 - 1), max(ry0 + 1, ry1 - 1)], outline="#ff8a65", width=1)
+                tag = f"#{i + 1} USB" if i == 0 else f"#{i + 1} RF"
+                draw.text((px0 + 4, ry0 + 2), tag, fill="#ffffff")
+
         draw.rectangle([px0, py0, max(px0 + 1, px1 - 1), max(py0 + 1, py1 - 1)], outline="#ff4b3a", width=2)
         hr = 5
         for cx, cy in ((px0, py0), (px1, py0), (px0, py1), (px1, py1)):
@@ -1495,11 +1612,38 @@ class WebcamApp:
         self.cam_canvas.delete("all")
         self.cam_canvas.create_image(0, 0, anchor="nw", image=self._cam_photo)
 
-    def _render_leds(self, grid: np.ndarray) -> None:
-        for y in range(ROWS):
-            row = self._led_items[y]
-            for x in range(COLS):
-                self.led_canvas.itemconfig(row[x], fill=LED_COLORS[int(grid[y, x])])
+    def _render_leds(self, grids: list[np.ndarray], bezel_gap: bool) -> None:
+        badges = len(grids)
+        gap = BEZEL_GAP_PX if (badges > 1 and bezel_gap) else 0
+        total_r = wall_total_rows(badges, bezel_gap)
+        pitch = max(4, min(14, 300 // max(1, total_r)))
+        label_w = 54 if badges > 1 else 0
+        img_w = LED_W
+        img_h = max(LED_H if badges == 1 else 0, total_r * pitch + LED_PAD * 2)
+        self.led_canvas.config(width=img_w, height=img_h)
+
+        img = Image.new("RGB", (img_w, img_h), (0x10, 0x06, 0x06))
+        draw = ImageDraw.Draw(img)
+        x_off = LED_PAD + label_w + max(0, (LED_W - LED_PAD * 2 - label_w - COLS * pitch) // 2)
+        y_off = max(LED_PAD, (img_h - total_r * pitch) // 2)
+        rad = max(1, (pitch - 2) // 2)
+
+        for i, grid in enumerate(grids):
+            base_y = y_off + i * (ROWS + gap) * pitch
+            if badges > 1:
+                tag = f"#{i + 1} USB" if i == 0 else f"#{i + 1} RF"
+                draw.text((6, base_y + max(0, (ROWS * pitch - 10) // 2)), tag, fill="#ff8a65" if i == 0 else "#9b9ba8")
+            for y in range(ROWS):
+                cy = base_y + y * pitch + pitch // 2
+                for x in range(COLS):
+                    cx = x_off + x * pitch + pitch // 2
+                    lv = int(grid[y, x])
+                    r, g, b = int(LED_RGB_LUT[lv, 0]), int(LED_RGB_LUT[lv, 1]), int(LED_RGB_LUT[lv, 2])
+                    draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(r, g, b))
+
+        self._led_photo = ImageTk.PhotoImage(img)
+        self.led_canvas.delete("all")
+        self.led_canvas.create_image(0, 0, anchor="nw", image=self._led_photo)
 
     def _tick(self) -> None:
         self.streamer.enabled = self.var_stream.get()
@@ -1524,11 +1668,11 @@ class WebcamApp:
         frame = self.capture.get_frame()
         if frame is not None:
             params = self._current_params()
-            grid = process_frame(frame, params)
-            self._last_grid = grid
-            self.streamer.submit_frame(grid)
+            grids = process_wall_frames(frame, params)
+            self._last_grids = grids
+            self.streamer.submit_wall_frames(grids)
             self._render_cam(frame, params)
-            self._render_leds(grid)
+            self._render_leds(grids, params["bezel_gap"])
         elif self.capture.error:
             self.cam_canvas.delete("all")
             self.cam_canvas.create_text(
@@ -1557,6 +1701,7 @@ def run_gui(
     gamma: float = 1.0,
     invert: bool = False,
     fps: float = 30.0,
+    badges: int = 1,
 ) -> int:
     root = tk.Tk()
     WebcamApp(
@@ -1568,6 +1713,7 @@ def run_gui(
         gamma=gamma,
         invert=invert,
         fps=fps,
+        badges=badges,
         start_hardware=True,
     )
     root.mainloop()
@@ -1576,11 +1722,12 @@ def run_gui(
 
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Interactive webcam or video file streamer GUI for Badge Magic (G16F)."
+        description="Interactive webcam or video file streamer GUI for Badge Magic (G64F / G64W)."
     )
     p.add_argument("video_pos", nargs="?", type=Path, default=None, help="Optional video file path")
     p.add_argument("--video", type=Path, default=None, help="Arbitrary video file to play/stream")
     p.add_argument("--camera", default="/dev/video0", help="V4L2 webcam device path (default: /dev/video0)")
+    p.add_argument("--badges", type=int, default=1, help="Number of stacked badges for wall mode (1..8, default: 1)")
     p.add_argument("--port", default=None, help="Serial port (default: auto-detect 0416:5020)")
     p.add_argument(
         "--dither",
@@ -1609,5 +1756,6 @@ if __name__ == "__main__":
             gamma=args.gamma,
             invert=args.invert,
             fps=args.fps,
+            badges=max(1, min(8, args.badges)),
         )
     )
