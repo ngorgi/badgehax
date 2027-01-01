@@ -164,6 +164,11 @@ int legacy_usb_rx(uint8_t *buf, uint16_t len)
 		gs_request_decay(buf[4], buf[5], max_iters);
 		return 0;
 	}
+	if (!gs_rx_is_active() && len == GS_WALL_CTRL_LEN &&
+	    memcmp(buf, GS_WALL_CTRL_MAGIC, 4) == 0) {
+		gs_request_wall_ctrl(buf[4], buf[5], buf[6], buf[7]);
+		return 0;
+	}
 
 	int gs = gs_rx_feed(buf, len);
 	if (gs != 0) {

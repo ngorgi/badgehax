@@ -43,18 +43,20 @@ typedef struct {
 
 void ble_link_init(void);
 void ble_link_start(uint8_t mode);
+void ble_link_wall_enter_slot(uint8_t slot, uint8_t blank_leds);
 void ble_link_stop(void);
 uint8_t ble_link_active(void);
 
 /* Callback wired to ble_link_radio_init() (also called directly by simulator). */
 void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
                     const uint8_t *payload, uint8_t len);
-void ble_link_wall_on_rx(const uint8_t *payload, uint8_t len);
+void ble_link_wall_on_rx(int8_t rssi, const uint8_t *payload, uint8_t len);
 
 /* Inspection helpers (used by simulator tests). */
 uint8_t ble_link_unit_count(void);
 uint8_t ble_link_my_slot(void);
 uint8_t ble_link_wall_slot(void);
+uint32_t ble_link_wall_frames(void);
 int8_t  ble_link_rssi_dbm(void);
 void    ble_link_arc_range(int8_t *rmin, int8_t *rmax, uint8_t *prox);
 uint8_t ble_link_id_overlay_active(void);

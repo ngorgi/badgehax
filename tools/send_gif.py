@@ -28,6 +28,7 @@ LIVE_MAGIC = b"G16F"
 MAGIC_64 = b"G64A"
 LIVE_MAGIC_64 = b"G64F"
 WALL_MAGIC_64 = b"G64W"
+WALL_MAGIC_16 = b"G16W"
 WALL_FLAG_COMMIT = 0x01
 LEVELS_64 = 64
 MAX_LEVEL_64 = LEVELS_64 - 1         # 63
@@ -212,6 +213,12 @@ def pack_wall_frame_64(slot: int, seq: int, levels: list[int], commit: bool = Fa
     """Pack 44x11 6-bit levels into a 370-byte G64W multi-badge wall packet."""
     flags = WALL_FLAG_COMMIT if commit else 0
     return struct.pack("<4sBBB", WALL_MAGIC_64, slot & 0x0F, seq & 0xFF, flags) + pack_pixels_64(levels)
+
+
+def pack_wall_frame_16(slot: int, seq: int, levels16: list[int], commit: bool = False) -> bytes:
+    """Pack 44x11 4-bit levels (0..15) into a 249-byte G16W single-RF-packet wall frame."""
+    flags = WALL_FLAG_COMMIT if commit else 0
+    return struct.pack("<4sBBB", WALL_MAGIC_16, slot & 0x0F, seq & 0xFF, flags) + pack_pixels(levels16)
 
 
 def detect_gif_is64(path: Path) -> bool:

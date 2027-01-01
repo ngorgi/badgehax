@@ -429,7 +429,13 @@ void ble_rf_link_update(const uint8_t *payload, uint8_t len)
 	seen.ble_link_adv_len = len;
 }
 void ble_rf_link_stop(void) { seen.ble_rf_active = false; }
-void ble_rf_wall_init(void (*cb)(const uint8_t *, uint8_t)) { (void)cb; }
+void ble_rf_wall_init(void (*cb)(int8_t, const uint8_t *, uint8_t)) { (void)cb; }
+void ble_rf_wall_config(uint8_t phy, uint8_t channel, uint8_t gap_ticks)
+{
+	(void)phy;
+	(void)channel;
+	(void)gap_ticks;
+}
 void ble_rf_wall_start(uint8_t is_tx)
 {
 	seen.ble_link_active = false;
@@ -443,9 +449,20 @@ void ble_rf_wall_tx_frame(uint8_t slot, uint8_t seq, const uint8_t *px363)
 	if (!seen.wall_rf_active || !seen.wall_rf_is_tx || !px363)
 		return;
 	seen.wall_tx_count++;
+	seen.wall_last_is64 = true;
 	seen.wall_last_slot = slot;
 	seen.wall_last_seq = seq;
 	memcpy(seen.wall_last_px, px363, 363);
+}
+void ble_rf_wall_tx_frame4(uint8_t slot, uint8_t seq, const uint8_t *px242)
+{
+	if (!seen.wall_rf_active || !seen.wall_rf_is_tx || !px242)
+		return;
+	seen.wall_tx_count++;
+	seen.wall_last_is64 = false;
+	seen.wall_last_slot = slot;
+	seen.wall_last_seq = seq;
+	memcpy(seen.wall_last_px, px242, 242);
 }
 void ble_rf_wall_tx_commit(uint8_t seq)
 {

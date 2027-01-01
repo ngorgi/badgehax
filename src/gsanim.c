@@ -19,7 +19,7 @@ static uint8_t  gs_rx_active;
 static uint8_t  gs_rx_hdr_valid;
 static uint8_t  gs_rx_is64;
 static uint8_t  gs_live_active;
-static uint8_t  gs_live_kind; /* 0 = G16F, 1 = G64F, 2 = G64W */
+static uint8_t  gs_live_kind; /* 0 = G16F, 1 = G64F, 2 = G64W, 3 = G16W */
 static uint16_t gs_live_fill;
 static uint8_t  gs_live_rx_px[GS64_FRAME_BYTES];
 static volatile uint8_t gs_live_rx_kind;
@@ -137,27 +137,22 @@ void gs_live_discard_pending(void)
 
 void gs_live_process_pending(void)
 {
-	uint8_t px[GS64_FRAME_BYTES];
-	uint8_t kind, slot = 0, seq = 0, flags = 0;
-
 	while (gs_live_unpack_pending) {
 		PFIC_DisableIRQ(USB_IRQn);
-		kind = gs_live_rx_kind;
-		if (kind == 2) {
-			slot = gs_live_rx_slot;
-			seq = gs_live_rx_seq;
-			flags = gs_live_rx_flags;
-		}
-		memcpy(px, gs_live_rx_px, kind == 0 ? GS_FRAME_BYTES : GS64_FRAME_BYTES);
+		uint8_t kind = gs_live_rx_kind;
+		uint8_t slot = gs_live_rx_slot;
+		uint8_t seq = gs_live_rx_seq;
+		uint8_t flags = gs_live_rx_flags;
+
+		if (kind >= 2)
+			gs_wall_packet_received(slot, seq, flags, kind == 2 ? 1u : 0u, gs_live_rx_px);
+		else if (kind == 1)
+			gs_commit_packed64_frame(gs_live_rx_px);
+		else
+			gs_commit_packed_frame(gs_live_rx_px);
+
 		gs_live_unpack_pending = 0;
 		PFIC_EnableIRQ(USB_IRQn);
-
-		if (kind == 2)
-			gs_wall_packet_received(slot, seq, flags, px);
-		else if (kind == 1)
-			gs_commit_packed64_frame(px);
-		else
-			gs_commit_packed_frame(px);
 	}
 }
 
@@ -165,11 +160,14 @@ static int gs_live_prefix_ok(const uint8_t *b, uint16_t n)
 {
 	return memcmp(b, GS_LIVE_MAGIC, n) == 0 ||
 	       memcmp(b, GS64_LIVE_MAGIC, n) == 0 ||
-	       memcmp(b, GS64_WALL_MAGIC, n) == 0;
+	       memcmp(b, GS64_WALL_MAGIC, n) == 0 ||
+	       memcmp(b, GS16_WALL_MAGIC, n) == 0;
 }
 
 static uint8_t gs_live_kind_from_magic(const uint8_t *b)
 {
+	if (memcmp(b, GS16_WALL_MAGIC, 4) == 0)
+		return 3u;
 	if (memcmp(b, GS64_WALL_MAGIC, 4) == 0)
 		return 2u;
 	if (memcmp(b, GS64_LIVE_MAGIC, 4) == 0)
@@ -231,11 +229,12 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 				gs_live_kind = gs_live_kind_from_magic(pb);
 			}
 
-			uint16_t pkt_sz = (gs_live_kind == 2) ? GS64_WALL_PACKET_SIZE
+			uint16_t pkt_sz = (gs_live_kind == 3) ? GS16_WALL_PACKET_SIZE
+			                : (gs_live_kind == 2) ? GS64_WALL_PACKET_SIZE
 			                : (gs_live_kind == 1) ? GS64_LIVE_PACKET_SIZE
 			                                      : GS_LIVE_PACKET_SIZE;
-			uint16_t hdr_sz = (gs_live_kind == 2) ? GS64_WALL_HDR_BYTES : 4;
-			uint16_t px_sz  = (gs_live_kind == 0) ? GS_FRAME_BYTES : GS64_FRAME_BYTES;
+			uint16_t hdr_sz = (gs_live_kind >= 2) ? GS64_WALL_HDR_BYTES : 4;
+			uint16_t px_sz  = (gs_live_kind == 0 || gs_live_kind == 3) ? GS_FRAME_BYTES : GS64_FRAME_BYTES;
 			uint16_t need = (uint16_t)(pkt_sz - gs_live_fill);
 			uint16_t take = len < need ? len : need;
 			memcpy(pb + gs_live_fill, buf, take);
@@ -244,7 +243,7 @@ int gs_rx_feed(const uint8_t *buf, uint16_t len)
 			len -= take;
 
 			if (gs_live_fill == pkt_sz) {
-				if (gs_live_kind == 2) {
+				if (gs_live_kind >= 2) {
 					gs_live_rx_slot  = pb[4];
 					gs_live_rx_seq   = pb[5];
 					gs_live_rx_flags = pb[6];

@@ -724,7 +724,7 @@ def _fmt_time(seconds: float) -> str:
 
 
 class BadgeStreamer:
-    """Background USB CDC sender streaming G64F (1 badge) or G64W (multi-badge wall)."""
+    """Background USB CDC sender streaming G64F/G16F (1 badge) or G64W/G16W (multi-badge wall)."""
 
     def __init__(self, port: str | None = None):
         self.requested_port = port
@@ -735,6 +735,7 @@ class BadgeStreamer:
         self.measured_fps = 0.0
         self.status_text = "Connecting..."
         self._latest_frames: list[list[int]] | None = None
+        self._latest_is64: bool = True
         self._wall_seq = 0
         self._lock = threading.Lock()
         self._ser_lock = threading.Lock()
@@ -759,13 +760,14 @@ class BadgeStreamer:
     def request_reconnect(self) -> None:
         self._reconnect.set()
 
-    def submit_wall_frames(self, grids: list[np.ndarray]) -> None:
+    def submit_wall_frames(self, grids: list[np.ndarray], is64: bool = True) -> None:
         frames = [[int(v) for v in g.reshape(-1)] for g in grids]
         with self._lock:
             self._latest_frames = frames
+            self._latest_is64 = bool(is64)
 
-    def submit_frame(self, grid: np.ndarray) -> None:
-        self.submit_wall_frames([grid])
+    def submit_frame(self, grid: np.ndarray, is64: bool = True) -> None:
+        self.submit_wall_frames([grid], is64=is64)
 
     def request_snapshot(self, grid: np.ndarray) -> None:
         flat = [int(v) for v in grid.reshape(-1)]
@@ -886,6 +888,7 @@ class BadgeStreamer:
 
             with self._lock:
                 frames = self._latest_frames
+                is64 = self._latest_is64
             if not frames:
                 time.sleep(0.02)
                 continue
@@ -894,27 +897,41 @@ class BadgeStreamer:
                 with self._ser_lock:
                     assert self._ser is not None
                     if len(frames) == 1:
-                        pkt = send_gif.pack_live_frame_64(frames[0])
+                        if is64:
+                            pkt = send_gif.pack_live_frame_64(frames[0])
+                        else:
+                            lv16 = [(v * 15 + 31) // 63 for v in frames[0]]
+                            pkt = send_gif.pack_live_frame(lv16)
                         for off in range(0, len(pkt), 64):
                             self._ser.write(pkt[off : off + 64])
                         self._ser.flush()
                     else:
                         seq = self._wall_seq
                         self._wall_seq = (self._wall_seq + 1) & 0xFF
-                        # Send RF receivers (#N..#2) first, then USB badge (#1) with COMMIT
+                        pace_s = 0.011 if is64 else 0.007
+                        # Send RF receivers (#N..#2) first, then USB badge (#1)
                         for slot in range(len(frames) - 1, 0, -1):
-                            pkt = send_gif.pack_wall_frame_64(slot, seq, frames[slot], commit=False)
+                            if is64:
+                                pkt = send_gif.pack_wall_frame_64(slot, seq, frames[slot], commit=False)
+                            else:
+                                lv16 = [(v * 15 + 31) // 63 for v in frames[slot]]
+                                pkt = send_gif.pack_wall_frame_16(slot, seq, lv16, commit=False)
                             for off in range(0, len(pkt), 64):
                                 self._ser.write(pkt[off : off + 64])
                             self._ser.flush()
-                            time.sleep(0.004)
-                        pkt0 = send_gif.pack_wall_frame_64(0, seq, frames[0], commit=True)
+                            time.sleep(pace_s)
+                        if is64:
+                            pkt0 = send_gif.pack_wall_frame_64(0, seq, frames[0], commit=True)
+                        else:
+                            lv16 = [(v * 15 + 31) // 63 for v in frames[0]]
+                            pkt0 = send_gif.pack_wall_frame_16(0, seq, lv16, commit=True)
                         for off in range(0, len(pkt0), 64):
                             self._ser.write(pkt0[off : off + 64])
                         self._ser.flush()
                 sent_count += 1
                 if len(frames) > 1:
-                    self.status_text = f"Wall ×{len(frames)}: {self.active_port}"
+                    tag = "64-lvl / 2-pkt" if is64 else "16-lvl / 1-pkt"
+                    self.status_text = f"Wall ×{len(frames)} ({tag}): {self.active_port}"
                 else:
                     self.status_text = f"Streaming: {self.active_port}"
             except Exception as exc:
@@ -967,6 +984,7 @@ class WebcamApp:
         self.drag_orig_bbox: tuple[float, float, float, float] = DEFAULT_BBOX
         self._cam_photo: ImageTk.PhotoImage | None = None
         self._led_photo: ImageTk.PhotoImage | None = None
+        self._led_mask_cache: dict[int, np.ndarray] = {}
         init_badges = max(1, min(8, int(badges)))
         self._last_grids: list[np.ndarray] = [np.zeros((ROWS, COLS), dtype=np.uint8) for _ in range(init_badges)]
         self._seeking = False
@@ -1612,7 +1630,17 @@ class WebcamApp:
         self.cam_canvas.delete("all")
         self.cam_canvas.create_image(0, 0, anchor="nw", image=self._cam_photo)
 
-    def _render_leds(self, grids: list[np.ndarray], bezel_gap: bool) -> None:
+    def _get_led_dot_mask(self, pitch: int) -> np.ndarray:
+        mask = self._led_mask_cache.get(pitch)
+        if mask is None:
+            rad = max(1, (pitch - 2) // 2)
+            c = pitch // 2
+            yy, xx = np.ogrid[:pitch, :pitch]
+            mask = ((xx - c) ** 2 + (yy - c) ** 2) <= (rad * rad)
+            self._led_mask_cache[pitch] = mask
+        return mask
+
+    def _render_leds_image(self, grids: list[np.ndarray], bezel_gap: bool) -> Image.Image:
         badges = len(grids)
         gap = BEZEL_GAP_PX if (badges > 1 and bezel_gap) else 0
         total_r = wall_total_rows(badges, bezel_gap)
@@ -1620,27 +1648,38 @@ class WebcamApp:
         label_w = 54 if badges > 1 else 0
         img_w = LED_W
         img_h = max(LED_H if badges == 1 else 0, total_r * pitch + LED_PAD * 2)
-        self.led_canvas.config(width=img_w, height=img_h)
-
-        img = Image.new("RGB", (img_w, img_h), (0x10, 0x06, 0x06))
-        draw = ImageDraw.Draw(img)
         x_off = LED_PAD + label_w + max(0, (LED_W - LED_PAD * 2 - label_w - COLS * pitch) // 2)
         y_off = max(LED_PAD, (img_h - total_r * pitch) // 2)
-        rad = max(1, (pitch - 2) // 2)
+
+        canvas = np.empty((img_h, img_w, 3), dtype=np.uint8)
+        canvas[:, :, 0] = 0x10
+        canvas[:, :, 1] = 0x06
+        canvas[:, :, 2] = 0x06
+
+        mask = self._get_led_dot_mask(pitch)
+        block_w = COLS * pitch
+        block_h = ROWS * pitch
+        tile_mask = np.tile(mask, (ROWS, COLS))
 
         for i, grid in enumerate(grids):
             base_y = y_off + i * (ROWS + gap) * pitch
-            if badges > 1:
-                tag = f"#{i + 1} USB" if i == 0 else f"#{i + 1} RF"
-                draw.text((6, base_y + max(0, (ROWS * pitch - 10) // 2)), tag, fill="#ff8a65" if i == 0 else "#9b9ba8")
-            for y in range(ROWS):
-                cy = base_y + y * pitch + pitch // 2
-                for x in range(COLS):
-                    cx = x_off + x * pitch + pitch // 2
-                    lv = int(grid[y, x])
-                    r, g, b = int(LED_RGB_LUT[lv, 0]), int(LED_RGB_LUT[lv, 1]), int(LED_RGB_LUT[lv, 2])
-                    draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(r, g, b))
+            colors = LED_RGB_LUT[grid]  # (11, 44, 3)
+            expanded = colors.repeat(pitch, axis=0).repeat(pitch, axis=1)  # (11*pitch, 44*pitch, 3)
+            roi = canvas[base_y : base_y + block_h, x_off : x_off + block_w]
+            np.copyto(roi, expanded, where=tile_mask[:, :, None])
 
+        img = Image.fromarray(canvas, mode="RGB")
+        if badges > 1:
+            draw = ImageDraw.Draw(img)
+            for i in range(badges):
+                base_y = y_off + i * (ROWS + gap) * pitch
+                tag = f"#{i + 1} USB" if i == 0 else f"#{i + 1} RF"
+                draw.text((6, base_y + max(0, (block_h - 10) // 2)), tag, fill="#ff8a65" if i == 0 else "#9b9ba8")
+        return img
+
+    def _render_leds(self, grids: list[np.ndarray], bezel_gap: bool) -> None:
+        img = self._render_leds_image(grids, bezel_gap)
+        self.led_canvas.config(width=img.width, height=img.height)
         self._led_photo = ImageTk.PhotoImage(img)
         self.led_canvas.delete("all")
         self.led_canvas.create_image(0, 0, anchor="nw", image=self._led_photo)
@@ -1670,7 +1709,7 @@ class WebcamApp:
             params = self._current_params()
             grids = process_wall_frames(frame, params)
             self._last_grids = grids
-            self.streamer.submit_wall_frames(grids)
+            self.streamer.submit_wall_frames(grids, is64=(params["levels_mode"] == "64"))
             self._render_cam(frame, params)
             self._render_leds(grids, params["bezel_gap"])
         elif self.capture.error:

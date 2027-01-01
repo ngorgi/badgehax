@@ -1528,26 +1528,52 @@ static bool shows_wall_seed(uint8_t seed)
 	return true;
 }
 
-static void inject_wall_rf(uint8_t slot, uint8_t seq, const uint8_t px[GS64_FRAME_BYTES], bool commit)
+static void pack_wall_4bpp(uint8_t out[GS_FRAME_BYTES], uint8_t seed)
 {
-	uint8_t pkt[126];
-	for (int c = 0; c < 3; c++) {
-		pkt[0] = 'W';
-		pkt[1] = 'L';
-		pkt[2] = (uint8_t)(((uint8_t)c << 6) | (slot & 0x0Fu));
-		pkt[3] = seq;
-		pkt[4] = 0;
-		memcpy(pkt + 5, px + c * 121, 121);
-		ble_link_wall_on_rx(pkt, 126);
+	for (int i = 0; i < GS_FRAME_BYTES; i++) {
+		uint8_t p0 = (uint8_t)((i * 2 + seed) & 15u);
+		uint8_t p1 = (uint8_t)((i * 2 + 1 + seed) & 15u);
+		out[i] = (uint8_t)(p0 | (p1 << 4));
 	}
-	if (commit) {
-		pkt[0] = 'W';
-		pkt[1] = 'L';
-		pkt[2] = (uint8_t)((3u << 6) | 0x0Fu);
-		pkt[3] = seq;
-		pkt[4] = 0;
-		ble_link_wall_on_rx(pkt, 5);
+}
+
+static bool shows_wall4_seed(uint8_t seed)
+{
+	const volatile uint8_t *f = grey_fb[grey_front];
+	for (int i = 0; i < LED_ROWS * LED_COLS; i++) {
+		uint8_t exp = gs4_to_64((uint8_t)((i + seed) & 15u));
+		if (f[i] != exp)
+			return false;
 	}
+	return true;
+}
+
+static void inject_wall_rf2(uint8_t slot, uint8_t seq, const uint8_t px[GS64_FRAME_BYTES])
+{
+	uint8_t pkt[187];
+	pkt[0] = 'W';
+	pkt[1] = 'L';
+	pkt[2] = (uint8_t)(slot & 0x0Fu); /* kind = 0 */
+	pkt[3] = seq;
+	pkt[4] = 0;
+	memcpy(pkt + 5, px, 182);
+	ble_link_wall_on_rx(-65, pkt, 187);
+
+	pkt[2] = (uint8_t)((1u << 6) | (slot & 0x0Fu)); /* kind = 1 */
+	memcpy(pkt + 5, px + 182, 181);
+	ble_link_wall_on_rx(-65, pkt, 186);
+}
+
+static void inject_wall_rf4(uint8_t slot, uint8_t seq, const uint8_t px[GS_FRAME_BYTES])
+{
+	uint8_t pkt[247];
+	pkt[0] = 'W';
+	pkt[1] = 'L';
+	pkt[2] = (uint8_t)((2u << 6) | (slot & 0x0Fu)); /* kind = 2: single-packet 4bpp */
+	pkt[3] = seq;
+	pkt[4] = 0;
+	memcpy(pkt + 5, px, 242);
+	ble_link_wall_on_rx(-65, pkt, 247);
 }
 
 static void send_usb_g64w(uint8_t slot, uint8_t seq, uint8_t flags, const uint8_t px[GS64_FRAME_BYTES])
@@ -1564,12 +1590,29 @@ static void send_usb_g64w(uint8_t slot, uint8_t seq, uint8_t flags, const uint8_
 	}
 }
 
+static void send_usb_g16w(uint8_t slot, uint8_t seq, uint8_t flags, const uint8_t px[GS_FRAME_BYTES])
+{
+	uint8_t pkt[GS16_WALL_PACKET_SIZE];
+	memcpy(pkt, GS16_WALL_MAGIC, 4);
+	pkt[4] = slot;
+	pkt[5] = seq;
+	pkt[6] = flags;
+	memcpy(pkt + 7, px, GS_FRAME_BYTES);
+	for (int at = 0; at < (int)sizeof(pkt); at += 64) {
+		int chunk = (int)sizeof(pkt) - at < 64 ? (int)sizeof(pkt) - at : 64;
+		check(legacy_usb_rx(pkt + at, chunk) == 0, "G16W USB chunk accepted");
+	}
+}
+
 static void wall_mode(void)
 {
 	uint8_t px1[GS64_FRAME_BYTES], px2[GS64_FRAME_BYTES], px0[GS64_FRAME_BYTES];
+	uint8_t px4_0[GS_FRAME_BYTES], px4_1[GS_FRAME_BYTES];
 	pack_wall_6bpp(px0, 1);
 	pack_wall_6bpp(px1, 5);
 	pack_wall_6bpp(px2, 9);
+	pack_wall_4bpp(px4_0, 3);
+	pack_wall_4bpp(px4_1, 7);
 
 	start();
 	open_entry(ENTRY_GAMES);
@@ -1590,24 +1633,28 @@ static void wall_mode(void)
 	// Wait out HUD overlay timer (~2 s) so incoming frame is unobstructed
 	run(2500);
 
-	// Receive complete 3-chunk RF frame + COMMIT for slot 1
-	inject_wall_rf(1, 10, px1, true);
-	run(40);
-	check(shows_wall_seed(5), "WALL RX displays exact 64-level frame for its slot");
+	// Receive complete 2-packet 6bpp RF frame for slot 1 (commits immediately!)
+	inject_wall_rf2(1, 10, px1);
+	run(20);
+	check(shows_wall_seed(5), "WALL RX commits 2-pkt 64-level frame immediately");
 
-	// Receive complete frame for a DIFFERENT slot (2): must not overwrite slot 1
-	inject_wall_rf(2, 11, px2, true);
-	run(40);
+	// Receive complete 2-packet frame for a DIFFERENT slot (2): must not overwrite slot 1
+	inject_wall_rf2(2, 11, px2);
+	run(20);
 	check(shows_wall_seed(5), "WALL RX ignores frames addressed to other slots");
+
+	// Receive single-packet 4bpp RF frame for slot 1
+	inject_wall_rf4(1, 12, px4_1);
+	run(20);
+	check(shows_wall4_seed(7), "WALL RX commits 1-pkt 16-level frame immediately");
 
 	// Exit WALL mode cleanly
 	press(&key2, HOLD);
 	check(mode == MENU && ble_link_active() == BLELINK_NONE && !seen.wall_rf_active,
 	      "holding KEY2 exits WALL mode and stops RF");
 
-	// USB TX bridge: G64W for slot 2, slot 1, then slot 0 + COMMIT
+	// USB TX bridge: G64W for slot 2, slot 1, then slot 0
 	seen.wall_tx_count = 0;
-	seen.wall_commit_count = 0;
 	send_usb_g64w(2, 42, 0, px2);
 	run(30);
 	send_usb_g64w(1, 42, 0, px1);
@@ -1616,13 +1663,39 @@ static void wall_mode(void)
 	run(40);
 	check(mode == NORMAL && seen.wall_rf_active && seen.wall_rf_is_tx,
 	      "G64W switches USB badge into WALL TX bridge mode");
-	check(seen.wall_tx_count == 2 && seen.wall_commit_count == 1,
-	      "G64W transmits 2 RF badges and 1 commit packet");
-	check(seen.wall_last_slot == 1 && seen.wall_last_seq == 42 && seen.wall_commit_seq == 42,
+	check(seen.wall_tx_count == 2 && seen.wall_last_is64,
+	      "G64W transmits 2 64-level RF badges");
+	check(seen.wall_last_slot == 1 && seen.wall_last_seq == 42,
 	      "G64W RF TX preserves slot and sequence");
 	check(memcmp(seen.wall_last_px, px1, GS64_FRAME_BYTES) == 0,
 	      "G64W RF TX payload matches slot 1 pixels");
-	check(shows_wall_seed(1), "USB badge #1 displays slot 0 pixels");
+	check(shows_wall_seed(1), "USB badge #1 displays slot 0 64-level pixels");
+
+	// USB TX bridge: G16W (1-pkt 4bpp RF)
+	seen.wall_tx_count = 0;
+	send_usb_g16w(1, 43, 0, px4_1);
+	run(30);
+	send_usb_g16w(0, 43, GS64_WALL_FLAG_COMMIT, px4_0);
+	run(40);
+	check(seen.wall_tx_count == 1 && !seen.wall_last_is64 && seen.wall_last_seq == 43,
+	      "G16W forwards 1-pkt 4bpp frame over RF");
+	check(memcmp(seen.wall_last_px, px4_1, GS_FRAME_BYTES) == 0,
+	      "G16W RF TX payload matches slot 1 4bpp pixels");
+	check(shows_wall4_seed(3), "USB badge #1 displays slot 0 4bpp pixels");
+
+	// USB GWAL control: enter WALL RX slot #3 (index 2), then exit back to MENU
+	uint8_t gwal_enter[8] = { 'G', 'W', 'A', 'L', 2, 0xFF, 0xFF, 0 };
+	check(legacy_usb_rx(gwal_enter, sizeof(gwal_enter)) == 0, "GWAL enter accepted");
+	run(30);
+	check(mode == GAME && ble_link_active() == BLELINK_WALL &&
+	      ble_link_wall_slot() == 2 && seen.wall_rf_active && !seen.wall_rf_is_tx,
+	      "GWAL enters WALL RX on requested slot #3");
+
+	uint8_t gwal_exit[8] = { 'G', 'W', 'A', 'L', 0xFF, 0xFF, 0xFF, 0 };
+	check(legacy_usb_rx(gwal_exit, sizeof(gwal_exit)) == 0, "GWAL exit accepted");
+	run(30);
+	check(mode == MENU && ble_link_active() == BLELINK_NONE && !seen.wall_rf_active,
+	      "GWAL 0xFF exits WALL mode back to MENU");
 }
 
 static void without_key1(void)

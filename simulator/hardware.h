@@ -39,6 +39,7 @@ extern struct seen {
 	bool wall_rf_active;
 	bool wall_rf_is_tx;
 	int  wall_tx_count;
+	bool wall_last_is64;
 	uint8_t wall_last_slot;
 	uint8_t wall_last_seq;
 	uint8_t wall_last_px[363];

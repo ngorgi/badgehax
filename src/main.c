@@ -74,6 +74,7 @@ static const char *menu_labels[] = {
 #define ANI_FLASH           (1 << 2)
 #define SCAN_BOOTLD_BTN     (1 << 3)
 #define BLE_NEXT_STEP       (1 << 4)
+#define GS_WALL_CTRL        (1 << 5)
 #define BLE_OFF_DONE 		(1 << 7)
 #define MENU_IDLE           (1 << 8)
 #define GS_NEXT_STEP        (1 << 9)
@@ -108,6 +109,10 @@ static volatile uint8_t gs_decay_pending = 0;
 static volatile uint8_t gs_decay_flags = 0;
 static volatile uint8_t gs_decay_on10 = 0;
 static volatile uint32_t gs_decay_max = 0;
+static volatile uint8_t gs_wctrl_slot = 0;
+static volatile uint8_t gs_wctrl_phy = 0xFF;
+static volatile uint8_t gs_wctrl_ch = 0xFF;
+static volatile uint8_t gs_wctrl_flags = 0;
 volatile int mode, is_play_sequentially = 1;
 
 static void mode_setup_normal();
@@ -115,6 +120,7 @@ static void enter_animation_mode();
 static void menu_idle_start();
 static void menu_idle_stop();
 static void games_stop();
+static void stop_all_animation();
 static void disp_menu();
 static void menu_up();
 static void menu_down();
@@ -373,6 +379,34 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		return events ^ GS_BOOTLOADER;
 	}
 
+	if (events & GS_WALL_CTRL) {
+		uint8_t slot  = gs_wctrl_slot;
+		uint8_t phy   = gs_wctrl_phy;
+		uint8_t ch    = gs_wctrl_ch;
+		uint8_t flags = gs_wctrl_flags;
+		ble_rf_wall_config(phy, ch, (uint8_t)(flags & 0x0Fu));
+		if (slot < BLELINK_WALL_MAX_SLOTS) {
+			ble_disable_advertise();
+			charging_dismiss();
+			menu_idle_stop();
+			games_stop();
+			stop_all_animation();
+			mode = GAME;
+			btn_onLongPress(KEY2, return_to_menu);
+#if HW_KEY_COUNT == 4
+			auxbtn_onOnePress(KEY4, return_to_menu);
+#endif
+			ble_link_wall_enter_slot(slot, (flags & 0x10u) != 0);
+		} else if (slot == 0xFE) {
+			if (wall_tx_radio_on)
+				ble_rf_wall_start(1);
+		} else if (slot == 0xFF) {
+			return_to_menu();
+		}
+		cdc_tx_poll((uint8_t *)"GWAL OK\n", 8, 50);
+		return events ^ GS_WALL_CTRL;
+	}
+
 	if (events & GS_STAT) {
 		if (gs_decay_pending) {
 			gs_decay_pending = 0;
@@ -383,20 +417,21 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		uint8_t disc_rc = 0xFF, adv_rc = 0xFF, prox = 0;
 		int8_t rmin = 0, rmax = 0;
 		uint8_t mac[6];
-		char buf[160];
+		char buf[176];
 
 		ble_link_get_mac(mac);
 		ble_link_radio_stats(&all_rx, &bl_rx, &disc_rc, &adv_rc);
 		ble_link_arc_range(&rmin, &rmax, &prox);
 		int n = snprintf(buf, sizeof(buf),
-			"BL m=%u n=%u s=%u rssi=%d mac=%02x%02x%02x%02x%02x%02x disc=%u adv=%u all=%lu bl=%lu chg=%u usb=%u bat=%d mode=%d cact=%u rng=%d..%d p=%u\n",
+			"BL m=%u n=%u s=%u rssi=%d mac=%02x%02x%02x%02x%02x%02x disc=%u adv=%u all=%lu bl=%lu chg=%u usb=%u bat=%d mode=%d cact=%u rng=%d..%d p=%u wf=%lu\n",
 			ble_link_active(), ble_link_unit_count(), ble_link_my_slot(),
 			(int)ble_link_rssi_dbm(),
 			mac[5], mac[4], mac[3], mac[2], mac[1], mac[0],
 			disc_rc, adv_rc, (unsigned long)all_rx, (unsigned long)bl_rx,
 			(unsigned)charging_status(), (unsigned)usb_is_connected(),
 			batt_raw2percent(batt_raw()), mode, (unsigned)charging_is_active(),
-			(int)rmin, (int)rmax, (unsigned)prox);
+			(int)rmin, (int)rmax, (unsigned)prox,
+			(unsigned long)ble_link_wall_frames());
 		if (n > 0)
 			cdc_tx_poll((uint8_t *)buf, n, 50);
 		return events ^ GS_STAT;
@@ -1069,21 +1104,24 @@ void gs_commit_levels64(const uint8_t *levels)
 		gs_vsync_pending = 1;
 }
 
-void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, const uint8_t *px363)
+void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, uint8_t is64, const uint8_t *px)
 {
+	(void)flags;
 	gs_live_was_wall = 1;
 	if (slot == 0) {
-		gs_commit_packed64_frame(px363);
-		if ((flags & GS64_WALL_FLAG_COMMIT) && wall_tx_radio_on)
-			ble_rf_wall_tx_commit(seq);
+		if (is64)
+			gs_commit_packed64_frame(px);
+		else
+			gs_commit_packed_frame(px);
 	} else if (slot < BLELINK_WALL_MAX_SLOTS) {
 		if (!wall_tx_radio_on) {
 			ble_rf_wall_start(1);
 			wall_tx_radio_on = 1;
 		}
-		ble_rf_wall_tx_frame(slot, seq, px363);
-		if (flags & GS64_WALL_FLAG_COMMIT)
-			ble_rf_wall_tx_commit(seq);
+		if (is64)
+			ble_rf_wall_tx_frame(slot, seq, px);
+		else
+			ble_rf_wall_tx_frame4(slot, seq, px);
 	}
 }
 
@@ -1128,6 +1166,25 @@ void gs_request_decay(uint8_t flags, uint8_t on_us_div10, uint32_t max_iters)
 	gs_decay_pending = 1;
 	if (common_taskid != INVALID_TASK_ID)
 		tmos_set_event(common_taskid, GS_STAT);
+}
+
+void gs_request_wall_ctrl(uint8_t slot, uint8_t phy, uint8_t channel, uint8_t flags)
+{
+	gs_wctrl_slot = slot;
+	gs_wctrl_phy = phy;
+	gs_wctrl_ch = channel;
+	gs_wctrl_flags = flags;
+	if (common_taskid != INVALID_TASK_ID)
+		tmos_set_event(common_taskid, GS_WALL_CTRL);
+}
+
+void gs_blank_display(void)
+{
+	fb_grayscale = 0;
+	gs_vsync_pending = 0;
+	memset((void *)fb, 0, sizeof(fb));
+	memset((void *)grey_fb, 0, sizeof(grey_fb));
+	grey_front = 0;
 }
 
 uint8_t ble_rx_allowed(void)

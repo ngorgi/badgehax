@@ -200,9 +200,13 @@ static uint8_t  opt_rx_zones[OPT_DCOLS];
 static uint16_t opt_disp_q4[OPT_DCOLS];
 
 /* RF Video Wall receiver state */
-#define WALL_CHUNK_BYTES (121)
 #define WALL_HDR_BYTES   (5)
-#define WALL_DATA_LEN    (WALL_HDR_BYTES + WALL_CHUNK_BYTES) /* 126 B */
+#define WALL_HALF0_BYTES (182)
+#define WALL_HALF1_BYTES (181)
+#define WALL_4BPP_BYTES  (242)
+#define WALL_HALF0_LEN   (WALL_HDR_BYTES + WALL_HALF0_BYTES) /* 187 B */
+#define WALL_HALF1_LEN   (WALL_HDR_BYTES + WALL_HALF1_BYTES) /* 186 B */
+#define WALL_4BPP_LEN    (WALL_HDR_BYTES + WALL_4BPP_BYTES)  /* 247 B */
 #define WALL_HUD_FRAMES  (60) /* ~2.0 s slot badge overlay */
 #define WALL_TIMEOUT_MS  (2000u)
 
@@ -210,11 +214,13 @@ static uint8_t  wall_slot = 1; /* default #2 (slot 0 is USB TX badge #1) */
 static uint8_t  wall_rx_buf[GS64_FRAME_BYTES];
 static uint8_t  wall_rx_seq = 0;
 static uint8_t  wall_rx_mask = 0;
-static volatile uint8_t wall_rx_ready = 0;
+static uint8_t  wall_rx_is4 = 0;
 static volatile uint8_t wall_commit_now = 0;
 static uint8_t  wall_has_signal = 0;
 static uint32_t wall_last_rx_ms = 0;
 static uint8_t  wall_hud_timer = 0;
+static uint8_t  wall_blank_leds = 0;
+static uint32_t wall_rx_frames = 0;
 
 static void set_max(uint8_t buf[LED_ROWS][LED_COLS], int x, int y, int v)
 {
@@ -527,7 +533,7 @@ static void build_beacon(ble_link_pkt_t *pkt)
 /* ------------------------------------------------------------------------- */
 /* Effect 1: Plasma / Magnetic Arc (RSSI-driven)                             */
 /* ------------------------------------------------------------------------- */
-static void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
+static __attribute__((noinline)) void render_arc(uint8_t buf[LED_ROWS][LED_COLS])
 {
 	memset(buf, 0, LED_ROWS * LED_COLS);
 
@@ -713,7 +719,7 @@ static void draw_char_5x7(uint8_t buf[LED_ROWS][LED_COLS], char c, int col, int 
 	}
 }
 
-static void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
+static __attribute__((noinline)) void render_koi(uint8_t buf[LED_ROWS][LED_COLS])
 {
 	memset(buf, 0, LED_ROWS * LED_COLS);
 
@@ -1087,7 +1093,7 @@ static void opt_start_calibrate(uint8_t with_grace)
 	opt_push_beacon();
 }
 
-static void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
+static __attribute__((noinline)) void render_optical(uint8_t buf[LED_ROWS][LED_COLS])
 {
 	memset(buf, 0, LED_ROWS * LED_COLS);
 
@@ -1240,27 +1246,45 @@ static void wall_overlay_slot_hud(uint8_t buf[LED_ROWS][LED_COLS], uint8_t slot)
 	draw_wall_str_3x5(buf, txt, 18, 3, 63);
 }
 
-static void wall_unpack_and_commit(const uint8_t *px363, uint8_t overlay_hud)
+static __attribute__((noinline)) void wall_commit_with_hud(const uint8_t *px, uint8_t is4)
 {
 	uint8_t buf[LED_ROWS][LED_COLS];
 	uint8_t *dst = &buf[0][0];
-	for (int i = 0; i < (LED_ROWS * LED_COLS) / 4; i++) {
-		const uint8_t *s = px363 + i * 3;
-		uint32_t v = (uint32_t)s[0] | ((uint32_t)s[1] << 8) | ((uint32_t)s[2] << 16);
-		dst[i * 4 + 0] = (uint8_t)(v & 0x3Fu);
-		dst[i * 4 + 1] = (uint8_t)((v >> 6) & 0x3Fu);
-		dst[i * 4 + 2] = (uint8_t)((v >> 12) & 0x3Fu);
-		dst[i * 4 + 3] = (uint8_t)((v >> 18) & 0x3Fu);
+	if (is4) {
+		for (int i = 0; i < GS_FRAME_BYTES; i++) {
+			uint8_t b = px[i];
+			dst[i * 2 + 0] = gs4_to_64(b & 0x0Fu);
+			dst[i * 2 + 1] = gs4_to_64((b >> 4) & 0x0Fu);
+		}
+	} else {
+		for (int i = 0; i < (LED_ROWS * LED_COLS) / 4; i++) {
+			const uint8_t *s = px + i * 3;
+			uint32_t v = (uint32_t)s[0] | ((uint32_t)s[1] << 8) | ((uint32_t)s[2] << 16);
+			dst[i * 4 + 0] = (uint8_t)(v & 0x3Fu);
+			dst[i * 4 + 1] = (uint8_t)((v >> 6) & 0x3Fu);
+			dst[i * 4 + 2] = (uint8_t)((v >> 12) & 0x3Fu);
+			dst[i * 4 + 3] = (uint8_t)((v >> 18) & 0x3Fu);
+		}
 	}
-	if (overlay_hud)
-		wall_overlay_slot_hud(buf, wall_slot);
+	wall_overlay_slot_hud(buf, wall_slot);
 	gs_commit_levels64(dst);
 }
 
-static void render_wall_idle(void)
+static void wall_unpack_and_commit(const uint8_t *px, uint8_t is4, uint8_t overlay_hud)
 {
-	uint8_t buf[LED_ROWS][LED_COLS];
-	memset(buf, 0, sizeof(buf));
+	if (overlay_hud) {
+		wall_commit_with_hud(px, is4);
+		return;
+	}
+	if (is4)
+		gs_commit_packed_frame(px);
+	else
+		gs_commit_packed64_frame(px);
+}
+
+static __attribute__((noinline)) void render_wall_idle(uint8_t buf[LED_ROWS][LED_COLS])
+{
+	memset(buf, 0, LED_ROWS * LED_COLS);
 
 	/* Subtle breathing corner accents while awaiting RF frames */
 	int pulse = 10 + ((isin64((int)(sim_tick >> 1)) + 127) >> 4);
@@ -1287,20 +1311,20 @@ static void render_wall_idle(void)
 	txt[6] = (char)('1' + (wall_slot % BLELINK_WALL_MAX_SLOTS));
 	txt[7] = '\0';
 	draw_wall_str_3x5(buf, txt, 8, 3, 63);
-	gs_commit_levels64(&buf[0][0]);
 }
+
+static void render_and_submit(void);
 
 static void wall_change_slot(int delta)
 {
 	wall_slot = (uint8_t)((wall_slot + delta + BLELINK_WALL_MAX_SLOTS) % BLELINK_WALL_MAX_SLOTS);
 	wall_rx_mask = 0;
-	wall_rx_ready = 0;
 	wall_commit_now = 0;
 	wall_hud_timer = WALL_HUD_FRAMES;
 	if (wall_has_signal)
-		wall_unpack_and_commit(wall_rx_buf, 1);
+		wall_unpack_and_commit(wall_rx_buf, wall_rx_is4, 1);
 	else
-		render_wall_idle();
+		render_and_submit();
 }
 
 static void render_and_submit(void)
@@ -1313,10 +1337,9 @@ static void render_and_submit(void)
 		render_koi(buf);
 	else if (active_mode == BLELINK_OPTICAL)
 		render_optical(buf);
-	else if (active_mode == BLELINK_WALL) {
-		render_wall_idle();
-		return;
-	} else
+	else if (active_mode == BLELINK_WALL)
+		render_wall_idle(buf);
+	else
 		return;
 
 	gs_commit_levels64(&buf[0][0]);
@@ -1440,8 +1463,8 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 	if (events & EVT_WALL_COMMIT) {
 		if (active_mode == BLELINK_WALL && wall_commit_now) {
 			wall_commit_now = 0;
-			wall_rx_ready = 0;
-			wall_unpack_and_commit(wall_rx_buf, wall_hud_timer > 0);
+			if (!wall_blank_leds)
+				wall_unpack_and_commit(wall_rx_buf, wall_rx_is4, wall_hud_timer > 0);
 		}
 		return events ^ EVT_WALL_COMMIT;
 	}
@@ -1452,17 +1475,13 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 			sim_tick++;
 			if (wall_hud_timer > 0) {
 				wall_hud_timer--;
-				if (wall_has_signal && !wall_commit_now)
-					wall_unpack_and_commit(wall_rx_buf, wall_hud_timer > 0);
-			}
-			if (wall_rx_ready && !wall_commit_now) {
-				wall_rx_ready = 0;
-				wall_unpack_and_commit(wall_rx_buf, wall_hud_timer > 0);
+				if (!wall_blank_leds && wall_has_signal && !wall_commit_now)
+					wall_unpack_and_commit(wall_rx_buf, wall_rx_is4, wall_hud_timer > 0);
 			}
 			if (wall_has_signal && (sim_ms - wall_last_rx_ms) > WALL_TIMEOUT_MS)
 				wall_has_signal = 0;
-			if (!wall_has_signal)
-				render_wall_idle();
+			if (!wall_blank_leds && !wall_has_signal)
+				render_and_submit();
 			tmos_start_task(link_taskid, EVT_FRAME_TICK, MS_TO_TMOS(FRAME_PERIOD_MS));
 			return events ^ EVT_FRAME_TICK;
 		}
@@ -1599,11 +1618,13 @@ void ble_link_start(uint8_t mode)
 	wall_slot = 1; /* default #2 (slot 0 is USB TX badge #1) */
 	wall_rx_seq = 0;
 	wall_rx_mask = 0;
-	wall_rx_ready = 0;
+	wall_rx_is4 = 0;
 	wall_commit_now = 0;
 	wall_has_signal = 0;
 	wall_last_rx_ms = 0;
 	wall_hud_timer = 0;
+	wall_blank_leds = 0;
+	wall_rx_frames = 0;
 
 	fb_grayscale = 0; /* load first frame directly into fb/fb_bcm */
 	render_and_submit();
@@ -1635,6 +1656,20 @@ void ble_link_start(uint8_t mode)
 	}
 }
 
+void ble_link_wall_enter_slot(uint8_t slot, uint8_t blank_leds)
+{
+	ble_link_start(BLELINK_WALL);
+	wall_slot = (uint8_t)(slot % BLELINK_WALL_MAX_SLOTS);
+	wall_blank_leds = blank_leds ? 1u : 0u;
+	if (wall_blank_leds) {
+		gs_blank_display();
+	} else {
+		fb_grayscale = 0;
+		render_and_submit();
+		fb_grayscale = 1;
+	}
+}
+
 void ble_link_stop(void)
 {
 	if (active_mode == BLELINK_NONE)
@@ -1646,8 +1681,8 @@ void ble_link_stop(void)
 	opt_is_scanner = 0;
 	opt_demote_pending = 0;
 	opt_remote_cal_pending = 0;
-	wall_rx_ready = 0;
 	wall_commit_now = 0;
+	wall_blank_leds = 0;
 	if (link_taskid != INVALID_TASK_ID) {
 		tmos_stop_task(link_taskid, EVT_FRAME_TICK);
 		tmos_stop_task(link_taskid, EVT_BEACON_TICK);
@@ -1803,40 +1838,69 @@ void ble_link_on_rx(const uint8_t addr[6], int8_t rssi,
 	}
 }
 
-void ble_link_wall_on_rx(const uint8_t *payload, uint8_t len)
+void ble_link_wall_on_rx(int8_t rssi, const uint8_t *payload, uint8_t len)
 {
 	if (active_mode != BLELINK_WALL || !payload || len < WALL_HDR_BYTES)
 		return;
 	if (payload[0] != 'W' || payload[1] != 'L')
 		return;
 
+	strongest_rssi = rssi;
+
 	uint8_t kind = (uint8_t)((payload[2] >> 6) & 0x03u);
 	uint8_t slot = (uint8_t)(payload[2] & 0x0Fu);
 	uint8_t seq  = payload[3];
 
-	if (kind < 3) {
-		if (len < WALL_DATA_LEN || slot != wall_slot)
+	if (kind == 0) {
+		if (len < WALL_HALF0_LEN || slot != wall_slot)
 			return;
-		if (seq != wall_rx_seq) {
+		if (seq != wall_rx_seq || wall_rx_is4) {
 			wall_rx_seq = seq;
 			wall_rx_mask = 0;
-			wall_rx_ready = 0;
+			wall_rx_is4 = 0;
 		}
-		memcpy(wall_rx_buf + (uint16_t)kind * WALL_CHUNK_BYTES,
-		       payload + WALL_HDR_BYTES, WALL_CHUNK_BYTES);
-		wall_rx_mask |= (uint8_t)(1u << kind);
-		if (wall_rx_mask == 0x07u) {
-			wall_rx_ready = 1;
+		memcpy(wall_rx_buf, payload + WALL_HDR_BYTES, WALL_HALF0_BYTES);
+		wall_rx_mask |= 0x01u;
+		if (wall_rx_mask == 0x03u) {
 			wall_has_signal = 1;
 			wall_last_rx_ms = sim_ms;
-		}
-	} else {
-		/* Broadcast COMMIT trigger */
-		if (wall_rx_ready) {
+			wall_rx_frames++;
 			wall_commit_now = 1;
 			if (link_taskid != INVALID_TASK_ID)
 				tmos_set_event(link_taskid, EVT_WALL_COMMIT);
 		}
+	} else if (kind == 1) {
+		if (len < WALL_HALF1_LEN || slot != wall_slot)
+			return;
+		if (seq != wall_rx_seq || wall_rx_is4) {
+			wall_rx_seq = seq;
+			wall_rx_mask = 0;
+			wall_rx_is4 = 0;
+		}
+		memcpy(wall_rx_buf + WALL_HALF0_BYTES, payload + WALL_HDR_BYTES, WALL_HALF1_BYTES);
+		wall_rx_mask |= 0x02u;
+		if (wall_rx_mask == 0x03u) {
+			wall_has_signal = 1;
+			wall_last_rx_ms = sim_ms;
+			wall_rx_frames++;
+			wall_commit_now = 1;
+			if (link_taskid != INVALID_TASK_ID)
+				tmos_set_event(link_taskid, EVT_WALL_COMMIT);
+		}
+	} else if (kind == 2) {
+		/* Single-packet 4bpp frame (247 B): instant commit! */
+		if (len < WALL_4BPP_LEN || slot != wall_slot)
+			return;
+		memcpy(wall_rx_buf, payload + WALL_HDR_BYTES, WALL_4BPP_BYTES);
+		wall_rx_seq = seq;
+		wall_rx_mask = 0x03u;
+		wall_rx_is4 = 1;
+		wall_has_signal = 1;
+		wall_last_rx_ms = sim_ms;
+		wall_rx_frames++;
+		wall_commit_now = 1;
+		if (link_taskid != INVALID_TASK_ID)
+			tmos_set_event(link_taskid, EVT_WALL_COMMIT);
 	}
 }
 
@@ -1855,6 +1919,11 @@ uint8_t ble_link_my_slot(void)
 uint8_t ble_link_wall_slot(void)
 {
 	return wall_slot;
+}
+
+uint32_t ble_link_wall_frames(void)
+{
+	return wall_rx_frames;
 }
 
 int8_t ble_link_rssi_dbm(void)

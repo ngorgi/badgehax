@@ -15,6 +15,8 @@
 #define GS_STAT_MAGIC_LEN   (8)
 #define GS_DECAY_MAGIC      "G16D"
 #define GS_DECAY_REQ_LEN    (10)
+#define GS_WALL_CTRL_MAGIC  "GWAL"
+#define GS_WALL_CTRL_LEN    (8)
 #define GS_ANIM_VERSION     (1)
 #define GS_FRAME_BYTES      (LED_COLS * LED_ROWS * 4 / 8) /* 242 bytes, 4bpp packed */
 #define GS_FRAME_RECORD     (2 + GS_FRAME_BYTES)          /* 2-byte LE delay_ms + pixels */
@@ -23,8 +25,10 @@
 #define GS64_FRAME_RECORD     (2 + GS64_FRAME_BYTES)        /* 2-byte LE delay_ms + pixels */
 #define GS64_LIVE_PACKET_SIZE (4 + GS64_FRAME_BYTES)        /* "G64F" + 363-byte 6bpp frame */
 #define GS64_WALL_MAGIC       "G64W"
-#define GS64_WALL_HDR_BYTES   (7)                           /* "G64W" + slot + seq + flags */
+#define GS16_WALL_MAGIC       "G16W"
+#define GS64_WALL_HDR_BYTES   (7)                           /* magic(4) + slot + seq + flags */
 #define GS64_WALL_PACKET_SIZE (GS64_WALL_HDR_BYTES + GS64_FRAME_BYTES) /* 370 bytes */
+#define GS16_WALL_PACKET_SIZE (GS64_WALL_HDR_BYTES + GS_FRAME_BYTES)   /* 249 bytes */
 #define GS64_WALL_FLAG_COMMIT (1u << 0)
 #define GS_FLASH_MAX_BYTES  (0x7C00)                      /* strictly below offlog @ 0x7C00 */
 #define GS_MAX_FRAMES       ((GS_FLASH_MAX_BYTES - sizeof(gs_anim_hdr_t)) / GS_FRAME_RECORD)
@@ -70,7 +74,7 @@ void gs_live_discard_pending(void);
 void gs_commit_packed_frame(const uint8_t *px);   /* 242-byte 4bpp */
 void gs_commit_packed64_frame(const uint8_t *px); /* 363-byte 6bpp */
 void gs_commit_levels64(const uint8_t *levels);   /* 484-byte raw 0..63 */
-void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, const uint8_t *px363);
+void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, uint8_t is64, const uint8_t *px);
 
 /* Implemented in main.c: schedules software jump to USB ISP bootloader. */
 void gs_request_bootloader(void);
@@ -78,6 +82,10 @@ void gs_request_bootloader(void);
 void gs_request_stat(void);
 /* Implemented in main.c: triggers digital LED decay diagnostic scan over USB CDC. */
 void gs_request_decay(uint8_t flags, uint8_t on_us_div10, uint32_t max_iters);
+/* Implemented in main.c: switches into/out of WALL mode and configures RF parameters. */
+void gs_request_wall_ctrl(uint8_t slot, uint8_t phy, uint8_t channel, uint8_t flags);
+/* Implemented in main.c: blanks all display buffers and stops grayscale refresh. */
+void gs_blank_display(void);
 
 /* Playback from Data-Flash. */
 int gs_anim_load(void);
