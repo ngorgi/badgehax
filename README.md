@@ -55,7 +55,7 @@ This fork targets the **`B1144C_260404`** LED badge variant (USB-C, 2 keys):
 
 - **Chipset:** WCH **CH582M** (RISC-V)
 - **Display:** **11×44** charlieplexed LED matrix (red, yellow, white, blue, pink, etc.)
-- **Buttons:** 2 keys (`KEY_COUNT=2`)
+- **Buttons:** 2 keys
 - **OEM BLE name often:** `LSLED` *(phone BLE is removed after flashing; runs pure `RF_PHY`)*
 - **USB IDs (running):** `0416:5020` (composite HID + CDC-ACM `/dev/ttyACM*`)
 - **USB IDs (WCH ISP bootloader):** `4348:55e0` or `1a86:55e0`
@@ -90,7 +90,7 @@ pip install pyserial Pillow
 tools/flash.py prebuilt/badgemagic-ch582.bin
 ```
 
-[prebuilt/badgemagic-ch582.bin](prebuilt/badgemagic-ch582.bin) is built for `KEY_COUNT=2` (`B1144C_260404`). Once flashed, future updates with `tools/flash.py` (or `tools/flash.sh`) enter bootloader mode automatically via `G16BOOT!` — no buttons required.
+[prebuilt/badgemagic-ch582.bin](prebuilt/badgemagic-ch582.bin) is built for the 2-key `B1144C_260404` badge. Once flashed, future updates with `tools/flash.py` (or `tools/flash.sh`) enter bootloader mode automatically via `G16BOOT!` — no buttons required.
 
 ### Branches & Tags
 
@@ -359,14 +359,13 @@ All custom grayscale/control commands travel over the USB CDC-ACM bulk OUT endpo
 
 ```bash
 export PREFIX=/path/to/MRS_Toolchain_Linux_x64_V1.92/RISC-V_Embedded_GCC/bin/riscv-none-embed-
-make clean && KEY_COUNT=2 make
+make clean && make
 ```
 
 Output binary: `build/badgemagic-ch582.bin`.
 
 Other upstream build flags (always run `make clean` when switching flags):
 
-- `KEY_COUNT=2` (for `B1144C_260404`) or `KEY_COUNT=4` (default)
 - `HARDWARE_REV1=1` (Micro-USB revision) or `HARDWARE_REV3=1` (rev 3)
 - `BUILD_DIR=custom-dir`
 

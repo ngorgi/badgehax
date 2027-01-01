@@ -11,7 +11,7 @@ TARGET = badgemagic-ch582
 # DEBUG = 1
 # Uncomment below to build for USB-C version
 # USBC_VERSION = 1
-# Set to 2 to build for 2-key hardware (default: 4)
+# Key count variant (default: 2)
 # KEY_COUNT = 2
 # optimization for size
 OPT = -Os
@@ -29,7 +29,7 @@ endif
 #######################################
 # key count variant
 #######################################
-KEY_COUNT ?= 4
+KEY_COUNT ?= 2
 
 #######################################
 # paths
