@@ -201,7 +201,11 @@ python3 tools/webcam_gui.py --shader plasma --badges 3
 - **Brightness Levels:** `64-lvl` (default, native 6-bit `G64F` / `G64A`), `16-lvl` (4-bit `G16F` / `G16A`), `4-lvl`, `3-lvl`.
 - **Image Adjustments:** `Brightness` (`-1.0..1.0`), `Contrast` (`0.2..3.0`), `Gamma` (`0.3..3.0`), `Edge Boost` (`0.0..2.0`), `Target FPS` (`5..58`).
 - **Toggles & Utility:** `Mirror` (defaults off for video/shader, on for webcam), `Auto-Level`, `Invert`, and `Reset Controls`.
-- **Wall Calibration (`Calibrate Wall` dialog):** live camera preview & selector, `Lock Exp` manual exposure slider, `Dwell(ms)` spinbox (default `1200 ms`, 8-frame rolling-shutter peak burst capture with two-wave RF retransmit), quick test buttons (`All ON`, `TL Marker`, `Dark`, `Live View`), **`Auto-Assign`** (ALOHA), **`Assign + Cal`**, **`Run Calibration`** (one-at-a-time sequential per-slot mode), and **`Apply Layout`** (`wall_layout.json` + **`Use Calibrated Layout`**). Also supports `Dedicated TX`, `TX Mode`, `RF PHY`, and `Channel` overrides in the main panel.
+- **Wall Calibration (`Calibrate Wall` dialog):** live camera preview & selector, `Lock Exp` manual exposure slider, `Dwell(ms)` spinbox (default `1200 ms`, 8-frame rolling-shutter peak burst capture with two-wave RF retransmit), quick test buttons (`All ON`, `TL Marker`, `Dark`, `Live View`), **`Auto-Assign`** (ALOHA), **`Assign + Cal`**, **`Run Calibration`** (one-at-a-time sequential per-slot mode), and **`Apply Layout`** (`wall_layout.json` + **`Use Mapped Layout`**). Also supports `Dedicated TX`, `TX Mode`, `RF PHY`, and `Channel` overrides in the main panel.
+
+![Python GUI running the Radial Ripple shader mapped across a 4-badge layout](assets/gui-ripple-wall.png)
+
+![Calibrate Wall dialog showing sequential detection for 4 badges](assets/gui-calibrate-dialog.png)
 
 ![RF Video Wall streaming across 4 arbitrarily placed mixed-color badges](assets/video-wall-demo.webp)
 
