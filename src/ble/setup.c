@@ -6,9 +6,7 @@
 #include "CH58x_common.h"
 
 #ifndef BLE_BUFF_LEN
-// MTU = 128 but clients should request new MTU, otherwise default will be 23.
-// A full stream_bitmap frame is 89 bytes and has to fit into one write (#194)
-#define BLE_BUFF_LEN (128 + 4)
+#define BLE_BUFF_LEN                        (27)
 #endif
 
 #ifndef BLE_TX_NUM_EVENT
@@ -21,21 +19,19 @@
 #endif
 
 #ifndef BLE_MEMHEAP_SIZE
-#define BLE_MEMHEAP_SIZE                    (1024 * 6)
+#define BLE_MEMHEAP_SIZE                    (1024 * 2)
 #endif
 
 #ifndef CENTRAL_MAX_CONNECTION
-#define CENTRAL_MAX_CONNECTION              1
+#define CENTRAL_MAX_CONNECTION              0
 #endif
 
 #ifndef BLE_BUFF_NUM
-// The BLE lib automatically stack up Write Long messages in Write handler.
-// A connection will be disconnected if this number is some how not enough.
-#define BLE_BUFF_NUM        (512 / 23)
+#define BLE_BUFF_NUM                        5
 #endif
 
 #ifndef PERIPHERAL_MAX_CONNECTION
-#define PERIPHERAL_MAX_CONNECTION           1
+#define PERIPHERAL_MAX_CONNECTION           0
 #endif
 
 static __attribute__((aligned(4), section(".noinit")))

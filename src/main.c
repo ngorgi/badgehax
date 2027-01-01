@@ -24,7 +24,6 @@
 #include "debug.h"
 
 #include "ble/setup.h"
-#include "ble/profile.h"
 
 #include "usb/usb.h"
 #include "legacyctrl.h"
@@ -38,7 +37,6 @@
 enum MODES {
 	MENU = 0,
     NORMAL,
-    DOWNLOAD,
 	GAME,
 	CHARGING,
 	POWER_OFF,
@@ -48,16 +46,16 @@ enum MODES {
 static int menu_cursor=0;
 #define MENU_ITEMS_COUNT 5
 static const char *menu_labels[] = {
+	"VIDEO WALL",
+	"KOI POND",
 	"ANIMATION",
-	"BT-PAIRING",
-	"GAMES",
-	"SECURITY",
+	"EXTRAS",
 	"OFF"
 };
-#define MENU_IDX_ANIMATION 0
-#define MENU_IDX_BLE       1
-#define MENU_IDX_GAMES     2
-#define MENU_IDX_SECURITY  3
+#define MENU_IDX_WALL      0
+#define MENU_IDX_KOI       1
+#define MENU_IDX_ANIMATION 2
+#define MENU_IDX_EXTRAS    3
 #define MENU_IDX_OFF       4
 
 #define ANI_BASE_SPEED_T      (200000) // uS
@@ -73,9 +71,10 @@ static const char *menu_labels[] = {
 #define ANI_MARQUE          (1 << 1)
 #define ANI_FLASH           (1 << 2)
 #define SCAN_BOOTLD_BTN     (1 << 3)
-#define BLE_NEXT_STEP       (1 << 4)
+#define GS_WALL_ASSIGN      (1 << 4)
 #define GS_WALL_CTRL        (1 << 5)
-#define BLE_OFF_DONE 		(1 << 7)
+#define GS_WALL_CMD         (1 << 6)
+#define GS_WALL_JOIN_LOG    (1 << 7)
 #define MENU_IDLE           (1 << 8)
 #define GS_NEXT_STEP        (1 << 9)
 #define GS_NOTIFY           (1 << 10)
@@ -103,6 +102,7 @@ volatile uint8_t gs_vsync_pending = 0;
 static uint32_t grey_pin[GREY_PINS][2], grey_mask[2];
 static volatile uint8_t gs_live_mode = 0;
 static uint8_t wall_tx_radio_on = 0;
+static uint8_t wall_tx_dedicated = 0;
 static uint8_t gs_live_was_wall = 0;
 static volatile int8_t gs_notify_status = 0;
 static volatile uint8_t gs_decay_pending = 0;
@@ -113,6 +113,26 @@ static volatile uint8_t gs_wctrl_slot = 0;
 static volatile uint8_t gs_wctrl_phy = 0xFF;
 static volatile uint8_t gs_wctrl_ch = 0xFF;
 static volatile uint8_t gs_wctrl_flags = 0;
+static volatile uint8_t gs_wcmd_seq = 0;
+static volatile uint8_t gs_wcmd_cmd = 0;
+static volatile uint8_t gs_wcmd_arg = 0;
+static volatile uint8_t gs_wcmd_ch = 0xFF;
+static volatile uint8_t gs_wcmd_phy = 0xFF;
+static volatile uint8_t gs_wcmd_rep = 1;
+static volatile uint8_t gs_wassign_seq = 0;
+static volatile uint8_t gs_wassign_epoch = 0;
+static volatile uint8_t gs_wassign_slot = 0;
+static uint8_t gs_wassign_mac[6];
+
+typedef struct {
+	int8_t  rssi;
+	uint8_t epoch;
+	uint8_t mac[6];
+} wall_join_ev_t;
+#define WALL_JOIN_Q_LEN (4)
+static wall_join_ev_t wall_join_q[WALL_JOIN_Q_LEN];
+static volatile uint8_t wall_join_head = 0;
+static volatile uint8_t wall_join_tail = 0;
 volatile int mode, is_play_sequentially = 1;
 
 static void mode_setup_normal();
@@ -125,9 +145,7 @@ static void disp_menu();
 static void menu_up();
 static void menu_down();
 void return_to_menu();
-static void enter_games_submenu(void);
-static void enter_security_submenu();
-static void bt_pairing_bypass();
+static void enter_extras_submenu(void);
 
 __HIGH_CODE
 static void bm_transition()
@@ -299,25 +317,40 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		return events ^ ANI_FLASH;
 	}
 
-	if (events & BLE_NEXT_STEP) {
-		ani_xbm_next_frame(&bluetooth, fb, 10, 0);
-
-		return events ^ BLE_NEXT_STEP;
-	}
-	
 	if (events & MENU_IDLE) {
 		enter_animation_mode();
 		return events ^ MENU_IDLE;
 	}
 
-	if (events & BLE_OFF_DONE) {
-		ble_disable_advertise();
-		if (badge_cfg.ble_always_on) {
-			enter_animation_mode();
-		} else {
-			return_to_menu();
+	if (events & GS_WALL_JOIN_LOG) {
+		while (wall_join_tail != wall_join_head) {
+			wall_join_ev_t ev = wall_join_q[wall_join_tail];
+			wall_join_tail = (uint8_t)((wall_join_tail + 1u) % WALL_JOIN_Q_LEN);
+			char jbuf[48];
+			int n = snprintf(jbuf, sizeof(jbuf),
+				"WJ %u %02x%02x%02x%02x%02x%02x %d\n",
+				(unsigned)ev.epoch,
+				ev.mac[5], ev.mac[4], ev.mac[3], ev.mac[2], ev.mac[1], ev.mac[0],
+				(int)ev.rssi);
+			if (n > 0)
+				cdc_tx_poll((uint8_t *)jbuf, n, 20);
 		}
-		return events ^ BLE_OFF_DONE;
+		return events ^ GS_WALL_JOIN_LOG;
+	}
+
+	if (events & GS_WALL_ASSIGN) {
+		uint8_t seq = gs_wassign_seq;
+		uint8_t epoch = gs_wassign_epoch;
+		uint8_t slot = gs_wassign_slot;
+		uint8_t mac[6];
+		memcpy(mac, gs_wassign_mac, 6);
+		if (!wall_tx_radio_on) {
+			ble_rf_wall_start(1);
+			wall_tx_radio_on = 1;
+		}
+		ble_rf_wall_tx_join_assign(seq, epoch, slot, mac, 3);
+		cdc_tx_poll((uint8_t *)"GWA OK\n", 7, 50);
+		return events ^ GS_WALL_ASSIGN;
 	}
 
 	if (events & GS_NEXT_STEP) {
@@ -335,14 +368,12 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	}
 
 	if (events & GS_LIVE_ENTER) {
-		ble_disable_advertise();
 		charging_dismiss();
 		menu_idle_stop();
 		games_stop();
 		tmos_stop_task(common_taskid, ANI_NEXT_STEP);
 		tmos_stop_task(common_taskid, ANI_MARQUE);
 		tmos_stop_task(common_taskid, ANI_FLASH);
-		tmos_stop_task(common_taskid, BLE_NEXT_STEP);
 		tmos_stop_task(common_taskid, GS_NEXT_STEP);
 		gs_anim_stop();
 		mode = NORMAL;
@@ -356,11 +387,12 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	if (events & GS_LIVE_UNPACK) {
 		gs_live_was_wall = 0;
 		gs_live_process_pending();
-		if (!gs_live_was_wall && wall_tx_radio_on) {
+		if (!gs_live_was_wall && wall_tx_radio_on && !wall_tx_dedicated) {
 			ble_rf_wall_stop();
 			wall_tx_radio_on = 0;
 		}
-		fb_grayscale = 1;
+		if (!wall_tx_dedicated)
+			fb_grayscale = 1;
 		return events ^ GS_LIVE_UNPACK;
 	}
 
@@ -386,7 +418,6 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 		uint8_t flags = gs_wctrl_flags;
 		ble_rf_wall_config(phy, ch, (uint8_t)(flags & 0x0Fu));
 		if (slot < BLELINK_WALL_MAX_SLOTS) {
-			ble_disable_advertise();
 			charging_dismiss();
 			menu_idle_stop();
 			games_stop();
@@ -397,14 +428,71 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 			auxbtn_onOnePress(KEY4, return_to_menu);
 #endif
 			ble_link_wall_enter_slot(slot, (flags & 0x10u) != 0);
+		} else if (slot == 0xFC) {
+			charging_dismiss();
+			menu_idle_stop();
+			games_stop();
+			stop_all_animation();
+			mode = GAME;
+			btn_onLongPress(KEY2, return_to_menu);
+#if HW_KEY_COUNT == 4
+			auxbtn_onOnePress(KEY4, return_to_menu);
+#endif
+			ble_link_start(BLELINK_KOI);
+		} else if (slot == 0xFD) {
+			charging_dismiss();
+			menu_idle_stop();
+			games_stop();
+			stop_all_animation();
+			mode = NORMAL;
+			gs_live_mode = 1;
+			wall_tx_dedicated = 1;
+			ble_rf_wall_start(1);
+			wall_tx_radio_on = 1;
+			gs_blank_display();
 		} else if (slot == 0xFE) {
-			if (wall_tx_radio_on)
-				ble_rf_wall_start(1);
+			wall_tx_dedicated = 0;
+			ble_rf_wall_start(1);
+			wall_tx_radio_on = 1;
 		} else if (slot == 0xFF) {
 			return_to_menu();
 		}
 		cdc_tx_poll((uint8_t *)"GWAL OK\n", 8, 50);
 		return events ^ GS_WALL_CTRL;
+	}
+
+	if (events & GS_WALL_CMD) {
+		uint8_t seq = gs_wcmd_seq;
+		uint8_t cmd = gs_wcmd_cmd;
+		uint8_t arg = gs_wcmd_arg;
+		uint8_t nch = gs_wcmd_ch;
+		uint8_t nphy = gs_wcmd_phy;
+		uint8_t rep = gs_wcmd_rep;
+		if (!wall_tx_radio_on) {
+			ble_rf_wall_start(1);
+			wall_tx_radio_on = 1;
+		}
+		if (cmd == 6) {
+			ble_rf_wall_tx_join_open(seq, arg, rep);
+		} else {
+			ble_rf_wall_tx_cmd(seq, cmd, arg, nch, nphy, rep);
+			if (!wall_tx_dedicated && cmd >= 1 && cmd <= 4) {
+				charging_dismiss();
+				menu_idle_stop();
+				tmos_stop_task(common_taskid, ANI_NEXT_STEP);
+				tmos_stop_task(common_taskid, ANI_MARQUE);
+				tmos_stop_task(common_taskid, ANI_FLASH);
+				tmos_stop_task(common_taskid, GS_NEXT_STEP);
+				gs_anim_stop();
+				mode = NORMAL;
+				gs_live_mode = 1;
+				btn_onLongPress(KEY2, return_to_menu);
+				gs_commit_fiducial_frame(cmd, arg, 0);
+				fb_grayscale = 1;
+			}
+		}
+		cdc_tx_poll((uint8_t *)"GWC OK\n", 7, 50);
+		return events ^ GS_WALL_CMD;
 	}
 
 	if (events & GS_STAT) {
@@ -440,20 +528,27 @@ static uint16_t common_tasks(tmosTaskID task_id, uint16_t events)
 	return 0;
 }
 
+static void on_wall_join_rx(int8_t rssi, uint8_t epoch, const uint8_t mac[6])
+{
+	uint8_t next = (uint8_t)((wall_join_head + 1u) % WALL_JOIN_Q_LEN);
+	if (next != wall_join_tail) {
+		wall_join_q[wall_join_head].rssi = rssi;
+		wall_join_q[wall_join_head].epoch = epoch;
+		memcpy(wall_join_q[wall_join_head].mac, mac, 6);
+		wall_join_head = next;
+	}
+	if (common_taskid != INVALID_TASK_ID)
+		tmos_set_event(common_taskid, GS_WALL_JOIN_LOG);
+}
+
 void ble_setup()
 {
 	ble_hardwareInit();
 	tmos_clockInit();
 	RF_RoleInit();
 
-	peripheral_init();
 	ble_link_radio_init(ble_link_on_rx);
-	ble_disable_advertise();
-
-	devInfo_registerService();
-	legacy_registerService();
-	batt_registerService();
-	ng_registerService();
+	ble_rf_wall_set_join_cb(on_wall_join_rx);
 }
 
 static void spawn_tasks()
@@ -488,16 +583,7 @@ static void games_stop()
 		ble_rf_wall_stop();
 		wall_tx_radio_on = 0;
 	}
-}
-
-static void start_ble_animation()
-{
-	tmos_stop_task(common_taskid, ANI_NEXT_STEP);
-	tmos_stop_task(common_taskid, ANI_MARQUE);
-	tmos_stop_task(common_taskid, ANI_FLASH);
-	memset(fb, 0, sizeof(fb));
-
-	tmos_start_reload_task(common_taskid, BLE_NEXT_STEP, 500000 / 625);
+	wall_tx_dedicated = 0;
 }
 
 static void start_normal_animation()
@@ -505,17 +591,11 @@ static void start_normal_animation()
 	tmos_start_reload_task(common_taskid, ANI_MARQUE, ANI_MARQUE_SPEED_T / 625);
 	tmos_start_reload_task(common_taskid, ANI_FLASH, ANI_FLASH_SPEED_T / 625);
 	tmos_start_task(common_taskid, ANI_NEXT_STEP, 500000 / 625);
-	tmos_stop_task(common_taskid, BLE_NEXT_STEP);
 }
 
 static void resume_from_streaming()
 {
-	if (badge_cfg.ble_always_on) {
-		ble_disable_advertise();
-		enter_animation_mode();
-	} else {
-		start_ble_animation();
-	}
+	enter_animation_mode();
 }
 
 static void stop_all_animation()
@@ -524,7 +604,6 @@ static void stop_all_animation()
 	tmos_stop_task(common_taskid, ANI_NEXT_STEP);
 	tmos_stop_task(common_taskid, ANI_MARQUE);
 	tmos_stop_task(common_taskid, ANI_FLASH);
-	tmos_stop_task(common_taskid, BLE_NEXT_STEP);
 	tmos_stop_task(common_taskid, GS_NEXT_STEP);
 	tmos_stop_task(common_taskid, GS_LIVE_ENTER);
 	tmos_stop_task(common_taskid, GS_LIVE_UNPACK);
@@ -534,6 +613,7 @@ static void stop_all_animation()
 		ble_rf_wall_stop();
 		wall_tx_radio_on = 0;
 	}
+	wall_tx_dedicated = 0;
 	gs_vsync_pending = 0;
 	gs_live_mode = 0;
 	fb_grayscale = 0;
@@ -677,49 +757,36 @@ static void menu_down(){
 	disp_menu();
 }
 
+static void start_ble_link_mode(uint8_t link_mode)
+{
+    mode = GAME;
+    menu_idle_stop();
+    stop_all_animation();
+#if HW_KEY_COUNT != 4
+    btn_onLongPress(KEY1, NULL);
+    btn_onLongPress(KEY2, return_to_menu);
+#endif
+    ble_link_start(link_mode);
+}
+
 static void menu_select(){
     switch (menu_cursor) {
+        case MENU_IDX_WALL:
+            start_ble_link_mode(BLELINK_WALL);
+            break;
+        case MENU_IDX_KOI:
+            start_ble_link_mode(BLELINK_KOI);
+            break;
         case MENU_IDX_ANIMATION:
             mode = NORMAL;
             btn_onOnePress(KEY1, NULL);
             btn_onOnePress(KEY2, bm_transition);
             mode_setup_normal();
             break;
-        case MENU_IDX_BLE:
-			mode = DOWNLOAD;
-			menu_idle_stop();
-			btn_onOnePress(KEY1, NULL);
-			btn_onOnePress(KEY2, NULL);
-			btn_onLongPress(KEY1, NULL);
-			btn_onLongPress(KEY2, return_to_menu);
-			if (badge_cfg.ble_security) {
-				uint16_t auth_code = tmos_rand() % 10000;
-				legacy_set_auth_code(auth_code);
-				ble_enable_advertise();
-		#if HW_KEY_COUNT == 4
-				auxbtn_onOnePress(KEY4, bt_pairing_bypass);
-		#else
-				btn_onLongPress(KEY1, bt_pairing_bypass);
-		#endif
-				disp_auth_code(auth_code);
-			} else {
-				ble_enable_advertise();
-				start_ble_animation();
-		#if HW_KEY_COUNT == 4
-				auxbtn_onOnePress(KEY4, return_to_menu);
-		#else
-				btn_onLongPress(KEY1, return_to_menu);
-		#endif
-			}
-			break;
-        case MENU_IDX_GAMES:
-            enter_games_submenu();
-            break;
-        case MENU_IDX_SECURITY:
-            enter_security_submenu();
+        case MENU_IDX_EXTRAS:
+            enter_extras_submenu();
             break;
         case MENU_IDX_OFF:
-            ble_disable_advertise();
             charging_dismiss();
             mode = POWER_OFF;
             menu_idle_stop();
@@ -735,139 +802,69 @@ static void menu_select(){
     }
 }
 
-static int security_submenu_sel = 0;  // 0 = ENABLE, 1 = DISABLE 
+// Extras submenu: 0 = Arc, 1 = Opt Demo
+#define EXTRAS_COUNT 2
+static int extras_submenu_sel = 0;
 
-static void disp_security_submenu()
+static void disp_extras_submenu(void)
 {
     memset(fb, 0, sizeof(fb));
-    if (security_submenu_sel == 0)
-        fb_putchar_small('>', 0, 0);
-    else
-        fb_putchar_small('>', 0, 6);
+    static const char *labels[] = { "ARC", "OPT DEMO" };
 
-    fb_puts_small("ENABLE", 6, 4, 0);
-    fb_puts_small("DISABLE", 7, 4, 6);
-    menu_idle_start();
-}
-
-static void security_submenu_nav()
-{
-    security_submenu_sel ^= 1;
-    disp_security_submenu();
-}
-
-static void security_submenu_select()
-{
-    badge_cfg.ble_security = (security_submenu_sel == 0) ? 1 : 0;
-    cfg_writeflash_def(&badge_cfg);
-    return_to_menu();
-}
-
-static void bt_pairing_bypass()
-{
-    legacy_bypass_auth();       // skip auth for this session
-#if HW_KEY_COUNT == 4
-    auxbtn_onOnePress(KEY4, return_to_menu);  // restore KEY4 to normal
-#else
-    btn_onLongPress(KEY1, return_to_menu);    // restore KEY1 long-press to normal
-#endif
-    start_ble_animation();      // drop PIN display, show BT animation
-}
-
-static void enter_security_submenu()
-{
-    stop_all_animation();
-    // cursor starts on current state
-    security_submenu_sel = badge_cfg.ble_security ? 0 : 1;
-    btn_onOnePress(KEY1, security_submenu_nav);   // navigate up/down
-    btn_onOnePress(KEY2, security_submenu_nav);   // navigate up/down
-#if HW_KEY_COUNT == 4
-    auxbtn_onOnePress(KEY3, security_submenu_select);  // confirm
-    auxbtn_onOnePress(KEY4, return_to_menu);           // cancel
-#else
-    btn_onLongPress(KEY1, security_submenu_select);    // confirm
-    btn_onLongPress(KEY2, badge_cfg.ble_always_on ? security_submenu_select : return_to_menu);
-#endif
-    disp_security_submenu();
-}
-
-// Games submenu: 0 = Arc, 1 = Koi Pond, 2 = Optical, 3 = Wall
-#define GAMES_COUNT 4
-static int games_submenu_sel = 0;
-
-static void disp_games_submenu(void)
-{
-    memset(fb, 0, sizeof(fb));
-    static const char *labels[] = { "ARC", "KOI POND", "OPTICAL", "WALL" };
-
-    int page  = games_submenu_sel / 2;
+    int page  = extras_submenu_sel / 2;
     int item0 = page * 2;
     int item1 = page * 2 + 1;
 
-    if (games_submenu_sel == item0)
+    if (extras_submenu_sel == item0)
         fb_putchar_small('>', 0, 0);
     fb_puts_small((char *)labels[item0], strlen(labels[item0]), 4, 0);
 
-    if (item1 < GAMES_COUNT) {
-        if (games_submenu_sel == item1)
+    if (item1 < EXTRAS_COUNT) {
+        if (extras_submenu_sel == item1)
             fb_putchar_small('>', 0, 6);
         fb_puts_small((char *)labels[item1], strlen(labels[item1]), 4, 6);
     }
     menu_idle_start();
 }
 
-static void games_submenu_nav(void)
+static void extras_submenu_nav(void)
 {
-    games_submenu_sel = (games_submenu_sel + 1) % GAMES_COUNT;
-    disp_games_submenu();
+    extras_submenu_sel = (extras_submenu_sel + 1) % EXTRAS_COUNT;
+    disp_extras_submenu();
 }
 
-static void games_submenu_select(void)
+static void extras_submenu_select(void)
 {
-    mode = GAME;
-    menu_idle_stop();
-    stop_all_animation();
-#if HW_KEY_COUNT != 4
-    btn_onLongPress(KEY1, NULL);
-    btn_onLongPress(KEY2, return_to_menu);
-#endif
-    switch (games_submenu_sel) {
+    switch (extras_submenu_sel) {
         case 0:
-            ble_link_start(BLELINK_ARC);
+            start_ble_link_mode(BLELINK_ARC);
             break;
         case 1:
-            ble_link_start(BLELINK_KOI);
-            break;
-        case 2:
-            ble_link_start(BLELINK_OPTICAL);
-            break;
-        case 3:
-            ble_link_start(BLELINK_WALL);
+            start_ble_link_mode(BLELINK_OPTICAL);
             break;
     }
 }
 
-static void enter_games_submenu(void)
+static void enter_extras_submenu(void)
 {
-    games_submenu_sel = 0;
+    extras_submenu_sel = 0;
     stop_all_animation();
 
-    btn_onOnePress(KEY1, games_submenu_nav);
-    btn_onOnePress(KEY2, games_submenu_nav);
+    btn_onOnePress(KEY1, extras_submenu_nav);
+    btn_onOnePress(KEY2, extras_submenu_nav);
 #if HW_KEY_COUNT == 4
-    auxbtn_onOnePress(KEY3, games_submenu_select);
+    auxbtn_onOnePress(KEY3, extras_submenu_select);
     auxbtn_onOnePress(KEY4, return_to_menu);
 #else
-    btn_onLongPress(KEY1, games_submenu_select);
-    btn_onLongPress(KEY2, badge_cfg.ble_always_on ? games_submenu_select : return_to_menu);
+    btn_onLongPress(KEY1, extras_submenu_select);
+    btn_onLongPress(KEY2, badge_cfg.ble_always_on ? extras_submenu_select : return_to_menu);
 #endif
 
-    disp_games_submenu();
+    disp_extras_submenu();
 }
 
 void return_to_menu()
 {
-    ble_disable_advertise();
     charging_dismiss();
     games_stop();
     stop_all_animation();
@@ -929,7 +926,7 @@ void reload_bmlist()
 static void mode_setup_normal()
 {
 	menu_idle_stop();
-	menu_cursor = MENU_IDX_ANIMATION; // holding the key again leads back here
+	menu_cursor = MENU_IDX_WALL; // holding the key again leads back here
 	btn_onOnePress(KEY2, bm_transition);
 	btn_onLongPress(KEY1, NULL);
 	btn_onLongPress(KEY2, return_to_menu);
@@ -937,7 +934,6 @@ static void mode_setup_normal()
 		tmos_stop_task(common_taskid, ANI_NEXT_STEP);
 		tmos_stop_task(common_taskid, ANI_MARQUE);
 		tmos_stop_task(common_taskid, ANI_FLASH);
-		tmos_stop_task(common_taskid, BLE_NEXT_STEP);
 		gs_live_mode = 0;
 		fb_grayscale = 0; /* load frame 0 directly into fb/fb_hi */
 		uint16_t delay = gs_anim_step();
@@ -992,7 +988,6 @@ static void enter_charging_mode(void)
 {
 	if (mode == POWER_OFF || gs_live_mode || streaming_enabled || gs_rx_is_active())
 		return;
-	ble_disable_advertise();
 	menu_idle_stop();
 	games_stop();
 	stop_all_animation();
@@ -1093,6 +1088,82 @@ void gs_commit_packed64_frame(const uint8_t *px)
 		gs_vsync_pending = 1;
 }
 
+static inline uint8_t gs2_to_64(uint8_t v2)
+{
+	return (uint8_t)((v2 & 0x03u) * 21u);
+}
+
+void gs_commit_packed2_frame(const uint8_t *px121)
+{
+	uint8_t target = fb_grayscale ? (uint8_t)(grey_front ^ 1) : grey_front;
+	volatile uint8_t *dst = grey_fb[target];
+	gs_vsync_pending = 0;
+	for (int i = 0; i < (LED_ROWS * LED_COLS) / 4; i++) {
+		uint8_t b = px121[i];
+		dst[i * 4 + 0] = gs2_to_64(b & 0x03u);
+		dst[i * 4 + 1] = gs2_to_64((b >> 2) & 0x03u);
+		dst[i * 4 + 2] = gs2_to_64((b >> 4) & 0x03u);
+		dst[i * 4 + 3] = gs2_to_64((b >> 6) & 0x03u);
+	}
+	if (fb_grayscale)
+		gs_vsync_pending = 1;
+}
+
+void gs_commit_packed_half4_frame(const uint8_t *px121)
+{
+	uint8_t target = fb_grayscale ? (uint8_t)(grey_front ^ 1) : grey_front;
+	volatile uint8_t *dst = grey_fb[target];
+	gs_vsync_pending = 0;
+	for (int i = 0; i < (LED_ROWS * (LED_COLS / 2)) / 2; i++) {
+		uint8_t b = px121[i];
+		uint8_t v0 = gs4_to_64(b & 0x0Fu);
+		uint8_t v1 = gs4_to_64(b >> 4);
+		dst[i * 4 + 0] = v0;
+		dst[i * 4 + 1] = v0;
+		dst[i * 4 + 2] = v1;
+		dst[i * 4 + 3] = v1;
+	}
+	if (fb_grayscale)
+		gs_vsync_pending = 1;
+}
+
+void gs_commit_packed1_frame(const uint8_t *px61)
+{
+	uint8_t target = fb_grayscale ? (uint8_t)(grey_front ^ 1) : grey_front;
+	volatile uint8_t *dst = grey_fb[target];
+	gs_vsync_pending = 0;
+	for (int i = 0; i < LED_ROWS * LED_COLS; i++) {
+		dst[i] = (px61[i >> 3] & (1u << (i & 7))) ? 63u : 0u;
+	}
+	if (fb_grayscale)
+		gs_vsync_pending = 1;
+}
+
+void gs_commit_fiducial_frame(uint8_t cmd, uint8_t arg, uint8_t slot)
+{
+	uint8_t target = fb_grayscale ? (uint8_t)(grey_front ^ 1) : grey_front;
+	volatile uint8_t *dst = grey_fb[target];
+	gs_vsync_pending = 0;
+	for (int y = 0; y < LED_ROWS; y++) {
+		for (int x = 0; x < LED_COLS; x++) {
+			uint8_t v = 0;
+			if (cmd == 1) {
+				v = 63u;
+			} else if (cmd == 2) {
+				v = (x < 16 && y < 5) ? 63u : 0u;
+			} else if (cmd == 3) {
+				v = (arg < 5u && ((((uint32_t)slot + 1u) >> arg) & 1u)) ? 63u : 0u;
+			} else if (cmd == 4) {
+				if (slot == (arg & 0x7Fu))
+					v = ((arg & 0x80u) == 0u || (x < 16 && y < 5)) ? 63u : 0u;
+			}
+			dst[y * LED_COLS + x] = v;
+		}
+	}
+	if (fb_grayscale)
+		gs_vsync_pending = 1;
+}
+
 void gs_commit_levels64(const uint8_t *levels)
 {
 	uint8_t target = fb_grayscale ? (uint8_t)(grey_front ^ 1) : grey_front;
@@ -1108,7 +1179,7 @@ void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, uint8_t i
 {
 	(void)flags;
 	gs_live_was_wall = 1;
-	if (slot == 0) {
+	if (!wall_tx_dedicated && slot == 0) {
 		if (is64)
 			gs_commit_packed64_frame(px);
 		else
@@ -1122,6 +1193,49 @@ void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, uint8_t i
 			ble_rf_wall_tx_frame(slot, seq, px);
 		else
 			ble_rf_wall_tx_frame4(slot, seq, px);
+	}
+}
+
+void gs_wall_packed_received(uint8_t fmt, uint8_t seq, const uint8_t slots[4], const uint8_t *px)
+{
+	uint8_t need_rf = wall_tx_dedicated ? 1u : 0u;
+	int count = (fmt == GS_WALL_FMT_1BPP) ? 4 : 2;
+	gs_live_was_wall = 1;
+
+	for (int k = 0; k < count; k++) {
+		uint8_t s = slots[k];
+		if (!wall_tx_dedicated && s == 0) {
+			if (fmt == GS_WALL_FMT_2BPP) {
+				gs_commit_packed2_frame(px + k * 121);
+			} else if (fmt == GS_WALL_FMT_H4BPP) {
+				gs_commit_packed_half4_frame(px + k * 121);
+			} else {
+				uint8_t local61[61];
+				int base = k * 484;
+				memset(local61, 0, sizeof(local61));
+				for (int i = 0; i < 484; i++) {
+					int src_bit = base + i;
+					if (px[src_bit >> 3] & (1u << (src_bit & 7)))
+						local61[i >> 3] |= (uint8_t)(1u << (i & 7));
+				}
+				gs_commit_packed1_frame(local61);
+			}
+		} else if (s < BLELINK_WALL_MAX_SLOTS) {
+			need_rf = 1u;
+		}
+	}
+
+	if (need_rf) {
+		if (!wall_tx_radio_on) {
+			ble_rf_wall_start(1);
+			wall_tx_radio_on = 1;
+		}
+		if (fmt == GS_WALL_FMT_2BPP)
+			ble_rf_wall_tx_frame2(seq, slots[0], px, slots[1], px + 121);
+		else if (fmt == GS_WALL_FMT_H4BPP)
+			ble_rf_wall_tx_frame_h4(seq, slots[0], px, slots[1], px + 121);
+		else
+			ble_rf_wall_tx_frame1(seq, slots, px);
 	}
 }
 
@@ -1178,6 +1292,29 @@ void gs_request_wall_ctrl(uint8_t slot, uint8_t phy, uint8_t channel, uint8_t fl
 		tmos_set_event(common_taskid, GS_WALL_CTRL);
 }
 
+void gs_request_wall_cmd(uint8_t seq, uint8_t cmd, uint8_t arg,
+                         uint8_t next_ch, uint8_t next_phy, uint8_t repeat)
+{
+	gs_wcmd_seq = seq;
+	gs_wcmd_cmd = cmd;
+	gs_wcmd_arg = arg;
+	gs_wcmd_ch = next_ch;
+	gs_wcmd_phy = next_phy;
+	gs_wcmd_rep = repeat ? repeat : 1u;
+	if (common_taskid != INVALID_TASK_ID)
+		tmos_set_event(common_taskid, GS_WALL_CMD);
+}
+
+void gs_request_wall_assign(uint8_t seq, uint8_t epoch, uint8_t slot, const uint8_t mac[6])
+{
+	gs_wassign_seq = seq;
+	gs_wassign_epoch = epoch;
+	gs_wassign_slot = slot;
+	memcpy(gs_wassign_mac, mac, 6);
+	if (common_taskid != INVALID_TASK_ID)
+		tmos_set_event(common_taskid, GS_WALL_ASSIGN);
+}
+
 void gs_blank_display(void)
 {
 	fb_grayscale = 0;
@@ -1187,32 +1324,18 @@ void gs_blank_display(void)
 	grey_front = 0;
 }
 
-uint8_t ble_rx_allowed(void)
-{
-	return mode == DOWNLOAD ? 1 : 0;
-}
-
 void handle_after_rx()
 {
     if (common_taskid == INVALID_TASK_ID)
         return; // still booting, the message is loaded from flash anyway
-    int from_ble = (mode == DOWNLOAD);
-    mode = NORMAL; /* close ble_rx_allowed() immediately; GATT write ACK still completes */
+    mode = NORMAL;
     charging_dismiss();
     is_play_sequentially = 1; // show all parts of the new message
     if (badge_cfg.reset_rx) {
         SYS_ResetExecute();
     } else {
         stop_all_animation();
-        if (from_ble) {
-            disp_ble_off();
-            tmos_start_task(common_taskid, BLE_OFF_DONE, 1500000 / 625);
-        } else if (badge_cfg.ble_always_on) {
-            tmos_set_event(common_taskid, BLE_OFF_DONE);
-        } else {
-            disp_ble_off();
-            tmos_start_task(common_taskid, BLE_OFF_DONE, 1500000 / 625);
-        }
+        enter_animation_mode();
     }
 }
 

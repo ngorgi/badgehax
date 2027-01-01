@@ -81,29 +81,21 @@ static void random_message(void)
 	for (int i = LEGACY_HEADER_SIZE; i < m.len + 64; i++)
 		m.data[i] = i < m.len ? rand() : 0;
 
-	int width = usb ? 64 : LEGACY_TRANSFER_WIDTH;
+	int width = 64;
 	int packets = (m.len + width - 1) / width, error = 0;
 	if (cut_off)
 		packets = rand() % packets;
 	for (int i = 0; i < packets && !error; i++)
-		error = usb ? legacy_usb_rx(m.data + i * width, width)
-			: legacy_ble_rx(m.data + i * width, width);
+		error = legacy_usb_rx(m.data + i * width, width);
 
-	if (chunks > LEGACY_MAX_CHUNKS && !badge_cfg.ble_security) {
+	if (chunks > LEGACY_MAX_CHUNKS) {
 		check(error || cut_off, "a message that is too large is rejected");
 		count.too_large++;
 	} else if (cut_off) {
 		count.cut_off++;
 	} else if (error) {
-		check(badge_cfg.ble_security && !usb, "a good message is accepted");
-		count.without_pin++;
+		check(false, "a good message is accepted");
 	} else {
-		for (int i = 0; more && i < 5; i++) {
-			uint8_t packet[LEGACY_TRANSFER_WIDTH];
-			for (unsigned int b = 0; b < sizeof(packet); b++)
-				packet[b] = rand() | 1;
-			check(legacy_ble_rx(packet, sizeof(packet)) < 0, "packets after the end are rejected");
-		}
 		run(5);
 		if (mode != NORMAL)
 			run(3500); // the end screen of a game
@@ -113,8 +105,8 @@ static void random_message(void)
 		check(stored(&m), "the message arrives as it was sent");
 		count.compared++;
 	}
-	if (rand() % 2)
-		legacy_reset_auth(); // disconnected
+	(void)more;
+	(void)usb;
 }
 
 static void random_keys(void)

@@ -9,7 +9,7 @@ SEED ?= 1
 ROUNDS ?= 5000
 
 FIRMWARE = main animation blelink bmlist button charging config data decaydiag font font3x5 \
-	gsanim legacyctrl ngctrl offlog power resource util xbm util/crc
+	gsanim legacyctrl offlog power resource util xbm util/crc
 SIMULATOR = hardware sim tests random
 
 CFLAGS = -std=gnu17 -g -O1

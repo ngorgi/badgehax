@@ -67,14 +67,9 @@ src/debug.c \
 src/leddrv.c \
 src/button.c \
 src/bmlist.c \
-src/ble/profile/legacy.c \
-src/ble/profile/batt.c \
-src/ble/profile/devinfo.c \
-src/ble/profile/ng.c \
 src/config.c \
 src/legacyctrl.c \
 src/util/crc.c \
-src/ngctrl.c \
 src/ble/setup.c \
 src/ble/peripheral.c \
 src/data.c \

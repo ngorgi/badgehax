@@ -10,7 +10,7 @@
 #define BLELINK_WALL      (4)
 
 #define BLELINK_MAX_PEERS      (7) /* up to 8 badges total (88x44 virtual pond) */
-#define BLELINK_WALL_MAX_SLOTS (8) /* up to 8 wall positions (#1..#8) */
+#define BLELINK_WALL_MAX_SLOTS (32) /* up to 32 wall positions (#1..#32) */
 
 #define OPT_FLAG_IS_SCANNER  (1u << 0)
 #define OPT_FLAG_CAL_ACTIVE  (1u << 1)

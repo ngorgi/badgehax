@@ -1,30 +1,35 @@
-# badgemagic-firmware (64-Level Grayscale & USB Streaming Fork)
+# badgemagic-firmware (64-Level Grayscale, USB Streaming & RF Video Wall Fork)
 
 > [!CAUTION]
 > **This repository is 100% vibe-coded.**
-> Every single change in this fork — the 64-level (6-bit) grayscale firmware, the camera-calibrated progressive stacked PWM LED driver, the USB CDC-ACM fixes, the custom serial protocols (`G64A`, `G64F`, `G64W`, `G16A`, `G16F`, `G16W`, `GWAL`, `G16BOOT!`, `G16STAT?`, `G16D`), the Python uploader, the webcam/video GUI streamer, the hands-free flasher, the simulator tests, and all 66 sample animations — was generated entirely by AI. **I have not written any of the code myself.**
+> Every single change in this fork — the 64-level (6-bit) grayscale firmware, the camera-calibrated progressive stacked PWM LED driver, the USB CDC-ACM fixes, the custom serial protocols (`G64A`, `G64F`, `G64W`, `G16A`, `G16F`, `G16W`, `G04W`, `GH4W`, `G01W`, `GWAL`, `GWC!`, `GWA!`, `G16BOOT!`, `G16STAT?`, `G16D`), the Python uploader, the webcam/video/shader GUI streamer, the ALOHA slot auto-negotiator & sequential fiducial auto-mapper, the hands-free flasher, the simulator tests, and all 66 sample animations — was generated entirely by AI. **I have not written any of the code myself.**
 >
 > Review before flashing, expect rough edges, and **use entirely at your own risk**.
 
 > [!NOTE]
-> This is a fork of [fabi160704/badgemagic-firmware](https://github.com/fabi160704/badgemagic-firmware) (branch `b1144c`, documented in [B1144C.md](B1144C.md)), which itself forks [fossasia/badgemagic-firmware](https://github.com/fossasia/badgemagic-firmware). See [CH582.md](CH582.md) and [BadgeBLE.md](BadgeBLE.md) for upstream hardware and BLE documentation.
+> This is a fork of [fabi160704/badgemagic-firmware](https://github.com/fabi160704/badgemagic-firmware) (branch `b1144c`, documented in [B1144C.md](B1144C.md)), which itself forks [fossasia/badgemagic-firmware](https://github.com/fossasia/badgemagic-firmware). See [CH582.md](CH582.md) for upstream hardware notes ([BadgeBLE.md](BadgeBLE.md) covers upstream BLE, which is removed in this fork).
 
 ---
 
 ## Features
 
 - **[64-Level (6-Bit) Camera-Calibrated Grayscale Engine](#1-persistent-flash-animations-g64a--g16a):** progressive stacked PWM (`src/greycal.h`, **~78 Hz**, **5 mA** for `1–5` lit LEDs / **20 mA** for `6–22` lit LEDs with camera-measured `B1144C` droop compensation, tear-free vsync double-buffered `grey_fb[2][484]`), up to **86 frames / ~58 FPS** stored persistently in Data-Flash in native 6-bit `G64A` (plus backwards-compatible 4-bit `G16A` up to **130 frames**). 64-level brightness method adapted from [xecaz/badge.magic.xecaz](https://github.com/xecaz/badge.magic.xecaz) and [unk1nd/badgemagic](https://github.com/unk1nd/badgemagic), with camera droop measurements from [taxfromdk/badgefun](https://github.com/taxfromdk/badgefun).
-- **[Live USB RAM Streaming (`G64F` / `G16F` / `G64W` / `G16W`) & Webcam / Video GUI](#2-live-usb-ram-streaming-g64f--g16f):** stream arbitrary GIFs, live V4L2 webcams (`--webcam`), or any video file (`--video`) at up to **~58 FPS** with zero flash wear, interrupt-safe main-loop unpacking, native **64-level (`G64F`)** streaming by default (plus `16-lvl` `G16F`, `4-lvl`, `3-lvl`), **multi-badge RF Video Wall (`G64W` / `G16W`, `--badges N`, 3 px bezel gap)**, interactive crop box, dithering (`Bayer`, `Floyd-Steinberg`, `Atkinson`), seek/speed controls, and one-click `Snapshot → Flash` (`G64A` / `G16A`) ([tools/webcam_gui.py](tools/webcam_gui.py)).
+- **[Live USB RAM Streaming (`G64F` / `G16F` / `G64W` / `G16W` / `G04W` / `GH4W` / `G01W`) & Webcam / Video / Shader GUI](#3-interactive-webcam-video--shader-gui---webcam----video----shader):** stream arbitrary GIFs, live V4L2 webcams (`--webcam`), any video file (`--video`), or **7 built-in procedural shaders** (`--shader`) at up to **~58 FPS** with zero flash wear, interrupt-safe main-loop unpacking, native **64-level (`G64F`)** streaming by default (plus `16-lvl` `G16F`, `4-lvl`, `3-lvl`), **multi-badge RF Video Wall** (up to **32 slots**, Dedicated TX `GWAL 0xFD`, packed modes `G04W`/`GH4W`/`G01W`, 3 px bezel gap), interactive crop box, dithering (`Bayer`, `Floyd-Steinberg`, `Atkinson`), seek/speed controls, **`Calibrate Wall`** dialog (live preview, camera selector, exposure lock, `1200 ms` dwell, 8-frame rolling-shutter peak burst capture, **`Auto-Assign`**, **`Assign + Cal`**, one-at-a-time sequential mapping), and one-click `Snapshot → Flash` (`G64A` / `G16A`) ([tools/webcam_gui.py](tools/webcam_gui.py)).
 - **[66 Built-In 64-Level Sample Animations](#4-sample-animation-library-66-built-in-64-level-gifs):** seamless-looping `44×11`, `84`-frame native 64-level `G64A` GIFs ready to flash or stream in `tools/samples/`.
-- **[Standalone Multi-Badge Wireless Modes (`GAMES` menu)](#5-multi-badge-wireless-modes-games--arc--koi-pond--optical--wall):** battery-powered badge-to-badge effects rendered natively in **64-level grayscale** with **3-pixel bezel gap compensation** (`1.5 px` per edge):
-  - **`ARC`** *(2 Mbps `RF_PHY` on 2440 MHz)* — RSSI-driven plasma & lightning with calibrated, spike-resistant autoranging.
-  - **`KOI POND`** *(BLE, up to 6–8 badges)* — vertically stacked pond with swimming koi, synced ripples, 3-second `#id/N` order overlay, and button-driven distributed slot reordering.
-  - **`OPTICAL`** *(experimental, 2 Mbps `RF_PHY`)* — pure-optical reverse-bias bottom-edge scanner/display + USB `G16D` / [tools/decay_viz.py](tools/decay_viz.py) diagnostic *(rough proof-of-concept — isn't all that great; see caveats below)*.
-  - **`WALL`** *(BLE Coded `S2` 500 kbps FEC `RF_PHY` on ch 23 / 2452 MHz)* — 1 USB bridge (`#1`) streaming 64-level (`G64W`, 2 packets) or 16-level (`G16W`, 1 packet) webcam/video frames over `RF_PHY` to `1..7` battery-powered RF receivers (`#2..#8`) with button- or USB-selectable positions (`GWAL`), 3-px bezel compensation, immediate commit, and ~98–99% frame delivery at 30 FPS across 40 cm.
+- **[Standalone Multi-Badge Pure `RF_PHY` Modes (`VIDEO WALL` / `KOI POND` / `EXTRAS`)](#5-multi-badge-wireless-modes-video-wall--koi-pond--extras):** phone BLE/GATT/`ngctrl` is completely stripped out (**~83 KB** flash, down from ~236 KB, with **+8.8 KB** extra free SRAM); all wireless modes run directly on WCH's proprietary **`RF_PHY`**, battery-powered, rendered natively in **64-level grayscale** with **3-pixel bezel gap compensation** (`1.5 px` per edge):
+  - **`VIDEO WALL`** *(Coded `S2` 500 kbps FEC `RF_PHY` on ch 23 / 2452 MHz, up to 32 slots)* — Hybrid (`#1` USB + RF TX) or Dedicated TX (`GWAL 0xFD`) streaming `G64W`/`G16W` or packed `G04W`/`GH4W`/`G01W` frames, **ALOHA slot auto-negotiation** (`GWC! cmd=6` + `GWA!`), and **one-at-a-time sequential webcam fiducial auto-mapping** ([tools/wall_mapper.py](tools/wall_mapper.py)) with mixed-color/brightness immunity.
+  - **`KOI POND`** *(Coded `S2` 500 kbps FEC `RF_PHY` on ch 10 / 2424 MHz)* — vertically stacked pond with swimming koi, synced ripples, 3-second `#id/N` order overlay, and button-driven distributed slot reordering.
+  - **`ARC`** *(2 Mbps `RF_PHY` on ch 17 / 2440 MHz, under `EXTRAS`)* — RSSI-driven plasma & lightning with calibrated, spike-resistant autoranging.
+  - **`OPT DEMO`** *(experimental, 2 Mbps `RF_PHY`, under `EXTRAS`)* — pure-optical reverse-bias bottom-edge scanner/display + USB `G16D` / [tools/decay_viz.py](tools/decay_viz.py) diagnostic *(rough proof-of-concept — isn't all that great; see caveats below)*.
 - **[64-Level USB Charging Progress Screen](#6-usb-charging-progress-screen):** animated battery bar, shimmer wave, pulsing bolt, and live percentage readout — persists while connected and automatically exits back to normal playback when power is disconnected (~0.8 s debounce), or can be dismissed anytime with a button press / USB upload.
-- **[Hands-Free USB Flashing (`G16BOOT!`) & USB CDC-ACM Fixes](#flashing):** automatic software bootloader entry via [tools/flash.py](tools/flash.py) (no holding buttons after initial flash), static USB descriptor buffer (no heap `realloc()` exhaustion), and a prebuilt binary included.
-- **[`BT-PAIRING`-Only Bluetooth Security Lockdown](#7-bluetooth-security--legacy-modes-usb-menu--legacy-1-bit):** connectable BLE advertising and GATT writes (`wang` / `NG`) are disabled by default outside the `BT-PAIRING` menu entry.
-- **[Upstream 1-Bit Compatibility & 46-Test PC Simulator](#running-the-simulator-tests):** preserves legacy 1-bit `wang` uploads (`CLOCK MODE` and classic games `SNAKE`, `FLAPPY`, `PONG` were stripped to free RAM and TMOS task headroom for double-buffered 64-level PWM), verified by badge-heap and guarded-heap simulator builds.
+- **[Hands-Free USB Flashing (`G16BOOT!`) & USB CDC-ACM Fixes](#flashing):** automatic software bootloader entry via [tools/flash.py](tools/flash.py) (`--all` / `--watch` batch flashing, ~18 s for 3 badges with the ~83 KB pure-`RF_PHY` build), static USB descriptor buffer (no heap `realloc()` exhaustion), and a prebuilt binary included.
+- **[Streamlined On-Badge Menu, Wired 1-Bit Compatibility & 38-Test PC Simulator](#running-the-simulator-tests):** menu simplified to **`VIDEO WALL`**, **`KOI POND`**, **`ANIMATION`**, **`EXTRAS`** (`ARC`, `OPT DEMO`), and **`OFF`** (phone BLE, `BT-PAIRING`, `SECURITY`, `GAMES`, `CLOCK MODE`, and classic games `SNAKE`/`FLAPPY`/`PONG` removed); legacy wired USB 1-bit `wang` uploads remain supported, verified by badge-heap and guarded-heap simulator builds.
+
+### Contents
+- [Supported Hardware](#supported-hardware) · [Quick Start](#quick-start-flash-prebuilt-binary-no-toolchain-needed) · [Branches & Tags](#branches--tags)
+- [1. Persistent Flash Animations (`G64A` / `G16A`)](#1-persistent-flash-animations-g64a--g16a) · [2. Live USB RAM Streaming (`G64F` / `G16F`)](#2-live-usb-ram-streaming-g64f--g16f) · [3. Webcam, Video & Shader GUI](#3-interactive-webcam-video--shader-gui---webcam----video----shader)
+- [4. Sample Library (66 GIFs)](#4-sample-animation-library-66-built-in-64-level-gifs) · [5. Multi-Badge Wireless Modes](#5-multi-badge-wireless-modes-video-wall--koi-pond--extras) · [6. Charging Screen](#6-usb-charging-progress-screen) · [7. Menu & Legacy USB](#7-on-badge-menu--legacy-usb-1-bit-compatibility)
+- [USB Serial Protocol Reference](#usb-serial-protocol-reference) · [Building & Testing](#prerequisites-building--testing) · [Flashing](#flashing) · [License & Credits](#license--credits)
 
 ---
 
@@ -37,9 +42,9 @@
 This fork targets the **`B1144C_260404`** LED badge variant (USB-C, 2 keys):
 
 - **Chipset:** WCH **CH582M** (RISC-V)
-- **Display:** **11×44** charlieplexed red LED matrix
+- **Display:** **11×44** charlieplexed LED matrix (red, yellow, white, blue, pink, etc.)
 - **Buttons:** 2 keys (`KEY_COUNT=2`)
-- **OEM BLE name often:** `LSLED` (changes to `LED Badge Magic` after flashing)
+- **OEM BLE name often:** `LSLED` *(phone BLE is removed after flashing; runs pure `RF_PHY`)*
 - **USB IDs (running):** `0416:5020` (composite HID + CDC-ACM `/dev/ttyACM*`)
 - **USB IDs (WCH ISP bootloader):** `4348:55e0` or `1a86:55e0`
 
@@ -65,7 +70,7 @@ cd badgehax
 
 # Install wchisp + Linux udev rule (one-time)
 sudo cp tools/50-led-badge.rules /etc/udev/rules.d/ && sudo udevadm control --reload
-# Install Python deps (add numpy, python3-tk, and ffmpeg if you want --webcam)
+# Install Python deps (add numpy, scipy, python3-tk, ffmpeg, and v4l-utils for GUI / webcam auto-mapping)
 pip install pyserial Pillow
 
 # Enter bootloader mode (first time only: hold KEY2 while plugging in USB,
@@ -79,7 +84,7 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 
 | Ref | Description |
 |---|---|
-| `4bit-grayscale` | Active branch: 64-level (6-bit) camera-calibrated progressive stacked PWM (`G64A`/`G64F`/`G64W` + backwards-compatible `G16A`/`G16F`/`G16W` + `GWAL` wall control), ~78 Hz droop-compensated scan, `G16BOOT!` flashing with `--all`/`--watch` batch modes, `--webcam`/`--video` GUI (64-level default, multi-badge wall mode), native 64-level `ARC` (2 Mbps `RF_PHY`) / `KOI POND` (BLE) / experimental `OPTICAL` (2 Mbps `RF_PHY`) / `WALL` (BLE Coded `S2` FEC `RF_PHY`, ch 23 / 2452 MHz) modes, `G16D` optical diagnostic, persistent 64-level charging screen, `BT-PAIRING`-only BLE lockdown, stripped clock & classic games, and 66 64-level sample GIFs. |
+| `4bit-grayscale` | Active branch: pure **`RF_PHY`** build (~83 KB flash, +8.8 KB free SRAM — phone BLE/GATT/`ngctrl` removed), 64-level (6-bit) progressive stacked PWM (`G64A`/`G64F`/`G64W` + `G16A`/`G16F`/`G16W` + packed `G04W`/`GH4W`/`G01W`), `GWAL` / `GWC!` / `GWA!` wall control & ALOHA slot auto-negotiation, sequential per-slot webcam fiducial auto-mapper (`tools/wall_mapper.py`), `KOI POND` migrated to Coded `S2` `RF_PHY` (ch 10 / 2424 MHz), 32-slot `WALL` on Coded `S2` (ch 23 / 2452 MHz, Hybrid & Dedicated TX), `G16BOOT!` flashing with `--all`/`--watch`, persistent 64-level charging screen, and 66 64-level sample GIFs. |
 | `4bit-v1` (tag) | Working 4-bit checkpoint before the ~99 Hz split-MSB BCM and `G16BOOT!` changes. |
 | `b1144c` | Working 2-bit (4-level) grayscale branch (`GM4A`/`GM4F`), based on upstream `fabi160704/badgemagic-firmware`. |
 
@@ -115,9 +120,15 @@ python3 tools/send_gif.py path/to/your.gif --64 --fit cover --dither bayer --gam
 | `gif` | — | Input GIF or image file. |
 | `--webcam` | off | Launch the interactive GUI streamer for a live webcam (`G64F` default / `G16F`). |
 | `--video PATH` | — | Launch the interactive GUI streamer for any video file (`G64F` default / `G16F`). |
-| `--camera PATH` | `/dev/video0` | V4L2 camera device for `--webcam`. |
-| `--badges N` | `1` | Number of stacked badges for `--webcam`/`--video` RF Video Wall mode (`1..8`, `G64W` for 64-lvl / `G16W` for 16/4/3-lvl). |
+| `--shader [NAME]` | — | Launch the interactive GUI with a built-in shader demo (`ripple+sweep`, `ripple`, `sweep`, `interference`, `plasma`, `spiral`, `radar`). |
+| `--camera PATH` | `auto` | V4L2 camera device for `--webcam` / calibration (`auto` prefers an external USB camera). |
+| `--badges N` | `1` | Number of stacked badges for wall mode (`1..8`; up to `32` via `wall_layout.json` / ALOHA / Dedicated TX). |
 | `--port PORT` | auto (`0416:5020`) | Explicit CDC serial port (e.g. `/dev/ttyACM0`). |
+| `--ports LIST` | — | Comma-separated TX serial ports for Multi-TX wall setups. |
+| `--tx-mode MODE` | `auto` | RF wall packet format (`auto`, `G64W`, `G16W`, `G04W`, `GH4W`, `G01W`). |
+| `--dedicated-tx` | off | Blank TX badge LEDs and forward all slots `0..31` over RF (`GWAL 0xFD`). |
+| `--phy PHY` | `S2` | RF PHY for Video Wall (`1M`, `2M`, `S8`, `S2`). |
+| `--channel CH` | `23` | RF channel `0..39` for Video Wall (default `23` / `2452 MHz`). |
 | `--64` | auto from GIF comment | Force 6-bit (64-level) `G64A` / `G64F` mode instead of 4-bit `G16A` / `G16F`. |
 | `--stream` | off | Stream frames live to RAM (`G64F` / `G16F`) instead of writing flash. |
 | `--loops N` | `0` (infinite) | Number of loops in `--stream` mode (`0` = until `Ctrl+C`). |
@@ -150,9 +161,9 @@ Because frames are unpacked in the main loop and latched at vsync, live updates 
 
 ---
 
-### 3. Interactive Webcam & Video-to-Badge GUI (`--webcam` / `--video`)
+### 3. Interactive Webcam, Video & Shader GUI (`--webcam` / `--video` / `--shader`)
 
-Capture live V4L2 webcam video **or play any video file** (`.mp4`, `.mkv`, `.webm`, `.avi`, `.mov`, `.gif`, etc.) via `ffmpeg`, crop any region interactively, tune image processing in real time, preview the exact `44×11` red LED output (64-entry palette), and stream `G64F` (default) or `G16F` frames live to the badge:
+Capture live V4L2 webcam video, **play any video file** (`.mp4`, `.mkv`, `.webm`, `.avi`, `.mov`, `.gif`, etc.) via `ffmpeg`, or run **built-in procedural shaders** — crop any region interactively, tune image processing in real time, preview the exact LED output (64-entry palette), and stream `G64F` (default), `G16F`, or multi-badge RF wall frames live:
 
 ```bash
 # Live webcam
@@ -166,15 +177,20 @@ python3 tools/send_gif.py --video path/to/video.mp4
 python3 tools/send_gif.py --webcam --badges 3
 python3 tools/send_gif.py --video path/to/video.mp4 --badges 3
 
+# Built-in shader demo (ripple+sweep, ripple, sweep, interference, plasma, spiral, radar)
+python3 tools/send_gif.py --shader --badges 3
+python3 tools/send_gif.py --shader ripple --badges 3
+
 # Or launch the GUI directly:
 python3 tools/webcam_gui.py
 python3 tools/webcam_gui.py path/to/video.mp4
 python3 tools/webcam_gui.py --video path/to/video.mp4 --badges 3
+python3 tools/webcam_gui.py --shader plasma --badges 3
 ```
 
 #### GUI Controls
 
-- **Source Switching:** `Open Video…` file picker and `Webcam` button to switch live between a video file and your camera.
+- **Source Switching:** `Open Video…` file picker, `Webcam`, and built-in **`Shaders`** (`Ripple + Sweep`, `Radial Ripple`, `Diagonal Sweep`, `Dual Interference`, `Plasma Waves`, `Hypnotic Spiral`, `Radar Sweep`) to test calibrated or stacked badge walls without a camera or video file (`Space` pauses).
 - **Live Source Canvas:** drag inside the box to move, drag corners to resize, or drag outside to draw a new bounding box. Arbitrary video aspect ratios are letterboxed unstretched inside the `640×360` canvas.
 - **Video Playback Bar** *(shown when a video is loaded)*: `Pause`/`Play` button (also bound to `Space`), interactive seek bar with `MM:SS / MM:SS` timecode, `Loop` toggle, and playback `Speed` slider (`0.25×..2.00×`).
 - **Multi-Badge Wall:** select `1`, `2`, `3`, `4`, or `6` stacked badges (or pass `--badges N` for any `1..8`), toggle **`Bezel Gap (3 px)`** (on by default, accounting for `1.5 px` per badge edge), and watch crop slice guides and `#1 USB` / `#2 RF` / `#3 RF` labels appear live on both canvases (rendered with a vectorized NumPy LED dot-mask preview). Automatically selects **`G64W`** (64-level, `11 ms` pacing — fits 2 RF receivers / 3 badges @ 30 FPS) or **`G16W`** (16/4/3-level, `7 ms` pacing — fits up to 4 RF receivers / 5 badges @ 30 FPS), sending RF slots first and then USB slot `#1`.
@@ -184,7 +200,10 @@ python3 tools/webcam_gui.py --video path/to/video.mp4 --badges 3
 - **Dithering:** `None`, `Bayer 4×4`, `Floyd-Steinberg`, `Atkinson`.
 - **Brightness Levels:** `64-lvl` (default, native 6-bit `G64F` / `G64A`), `16-lvl` (4-bit `G16F` / `G16A`), `4-lvl`, `3-lvl`.
 - **Image Adjustments:** `Brightness` (`-1.0..1.0`), `Contrast` (`0.2..3.0`), `Gamma` (`0.3..3.0`), `Edge Boost` (`0.0..2.0`), `Target FPS` (`5..58`).
-- **Toggles & Utility:** `Mirror` (defaults off for video, on for webcam), `Auto-Level`, `Invert`, and `Reset Controls`.
+- **Toggles & Utility:** `Mirror` (defaults off for video/shader, on for webcam), `Auto-Level`, `Invert`, and `Reset Controls`.
+- **Wall Calibration (`Calibrate Wall` dialog):** live camera preview & selector, `Lock Exp` manual exposure slider, `Dwell(ms)` spinbox (default `1200 ms`, 8-frame rolling-shutter peak burst capture with two-wave RF retransmit), quick test buttons (`All ON`, `TL Marker`, `Dark`, `Live View`), **`Auto-Assign`** (ALOHA), **`Assign + Cal`**, **`Run Calibration`** (one-at-a-time sequential per-slot mode), and **`Apply Layout`** (`wall_layout.json` + **`Use Calibrated Layout`**). Also supports `Dedicated TX`, `TX Mode`, `RF PHY`, and `Channel` overrides in the main panel.
+
+![RF Video Wall streaming across 4 arbitrarily placed mixed-color badges](assets/video-wall-demo.webp)
 
 ---
 
@@ -215,28 +234,36 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/samples/generate_all.py
 
 ---
 
-### 5. Multi-Badge Wireless Modes (`GAMES` → `ARC` / `KOI POND` / `OPTICAL` / `WALL`)
+### 5. Multi-Badge Wireless Modes (`VIDEO WALL` / `KOI POND` / `EXTRAS`)
 
 Badges run standalone on battery, locking animation clocks strictly to the lowest-MAC leader and compensating for a **3-pixel physical bezel gap** (`1.5 px` per badge edge) between adjacent badges.
 
 - **`ARC` (side-by-side, RSSI-driven over 2 Mbps `RF_PHY`):** uses WCH's proprietary 2.4 GHz `RF_PHY` on a fixed **2440 MHz** channel (`~45–50 pkt/s`, ~1 dB RSSI stability — eliminating BLE 3-channel multipath bounce). Magnetic corona, tendrils, plasma pulses, and synchronized lightning bolts bridge across the horizontal bezel gap and intensify as badges approach. Automatic **RSSI min/max autoranging** starts at `-87..-71 dBm` (calibrated for far `-88..-85`, ~10 cm `-75`, edge-to-edge `-72..-71 dBm`), expands down immediately while slewing upward gently to ignore brief placement spikes, and relaxes inward (~0.95 dB/s) with a `12 dB` minimum span (`-73 dBm` max floor) and `1.5 dB` top headroom so touching edge-to-edge holds steady full thunder.
-- **`KOI POND` (stacked vertically, auto-expands up to 8 badges over BLE — tested reliably up to ~6):** uses coexisting BLE Peripheral + Central advertising and passive scanning (`0xFFFF` `"BL"` manufacturer-data beacons). Articulated 64-level koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` rows for 2 badges, `39` for 3, etc.) with tangent-following spines and vertical weaving across the 3-px bezel gap. Whenever a new device joins or positions change, every affected badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. Pressing **KEY1** or **KEY2** reorders the badge up or down in the stack, advertising the claimed `slot_hint`, `slot_ver`, and direction flag so all badges negotiate a conflict-free permutation automatically. *(Tested up to 6 badges reliably; a 7th badge can cause instability.)*
-- **`OPTICAL` (experimental 2-badge optical scanner/display over 2 Mbps `RF_PHY`):** uses the bottom-row `PB19` charlieplexed LEDs as reverse-biased photodiodes illuminated by their flanking `20 mA` neighbor LEDs (purely optical — no capacitive touch or internal pull-down). One badge acts as the **SCANNER** (blanking its display while sweeping 22 bottom-row zones) and streams packed 4-bit zone deltas plus a weighted centroid over 2 Mbps `RF_PHY` to the **DISPLAY** badge, which renders a smoothed 64-level wave and top-row pointer caret.
+- **`KOI POND` (stacked vertically, auto-expands up to 8 badges over Coded `S2` `RF_PHY`):** uses WCH's proprietary **Coded `S2` (500 kbps FEC) `RF_PHY`** on fixed **Channel 10 (`2424 MHz`, `accessAddress = 0x52464B4F` / `"RFKO"`, 80 ms base period + random jitter)** — no BLE stack required. Articulated 64-level koi swim strictly inside the bounded multi-badge tank (`11` solo, `25` rows for 2 badges, `39` for 3, `53` for 4, etc.) with tangent-following spines and vertical weaving across the 3-px bezel gap. Whenever a new device joins or positions change, every affected badge displays its numerical order (`#1/2`, `#2/2`, etc.) centered on screen for **3 seconds**. Pressing **KEY1** or **KEY2** reorders the badge up or down in the stack, advertising the claimed `slot_hint`, `slot_ver`, and direction flag so all badges negotiate a conflict-free permutation automatically. *(Also enterable remotely over USB via `GWAL 0xFC`.)*
+
+  ![Koi Pond demo across 4 stacked mixed-color badges](assets/koi-pond-demo.webp)
+
+- **`OPT DEMO` (experimental 2-badge optical scanner/display over 2 Mbps `RF_PHY`, under `EXTRAS`):** uses the bottom-row `PB19` charlieplexed LEDs as reverse-biased photodiodes illuminated by their flanking `20 mA` neighbor LEDs (purely optical — no capacitive touch or internal pull-down). One badge acts as the **SCANNER** (blanking its display while sweeping 22 bottom-row zones) and streams packed 4-bit zone deltas plus a weighted centroid over 2 Mbps `RF_PHY` to the **DISPLAY** badge, which renders a smoothed 64-level wave and top-row pointer caret.
   > **Honest caveat — this isn't all that great:** sensing through the plastic case with ordinary red LEDs as photodiodes gives a **weak, noisy, slow (~2 Hz)** signal restricted to the **bottom edge only**, and it drifts whenever ambient lighting or badge positioning changes, requiring frequent recalibration. Treat it as a quirky hardware experiment rather than a reliable touch sensor. For raw tuning/visualization over USB, use `PYTHONDONTWRITEBYTECODE=1 python3 tools/decay_viz.py --delta`.
-- **`WALL` (multi-badge RF Video Wall, 1 USB + `1..7` RF receivers over BLE Coded `S2` `RF_PHY`):** uses **BLE Coded `S2` (500 kbps FEC)** on fixed **Channel 23 (`2452 MHz`, between Wi-Fi ch 6 & 11; `accessAddress = 0x5246574C` / `"RFWL"`)**, isolated from `ARC`/`OPTICAL` on ch 17. Any badge connected to USB automatically becomes **Position `#1`** the moment `G64W`/`G16W` packets arrive (no need to enter a menu on `#1`), displaying slot `0` locally and rebroadcasting slots `1..N-1` as **2 packets (`187 B` + `186 B`, `6bpp` `G64W`)** with a 2-tick TMOS inter-packet gap or **1 single packet (`247 B`, `4bpp` `G16W`)**, committing immediately on arrival for tear-free **30 FPS** playback (~98–99% frame delivery across 40 cm, even at `-89 dBm`). Battery-powered receivers enter **`GAMES` → `WALL`** (or switch remotely via USB `GWAL`), default to **`#2`**, show a breathing `WALL #N` idle screen until frames arrive, and flash a ~2 s centered `#N` pill when switching positions with **KEY1** / **KEY2**. The GUI skips **3 rows (`1.5 px` per edge)** between adjacent badges by default (`44×39` virtual wall for 3 badges).
+- **`VIDEO WALL` (multi-badge RF Video Wall, up to 32 slots over Coded `S2` `RF_PHY`):** uses **Coded `S2` (500 kbps FEC)** on fixed **Channel 23 (`2452 MHz`, between Wi-Fi ch 6 & 11; `accessAddress = 0x5246574C` / `"RFWL"`)**, isolated from `ARC`/`OPT DEMO` (ch 17) and `KOI POND` (ch 10). Supports **Hybrid TX** (`#1` USB + RF TX, `GWAL 0xFE` or automatic on incoming `G64W`/`G16W`) and **Dedicated TX** (`GWAL 0xFD`, blanks TX LEDs and forwards all slots `0..31` over RF), plus packed multi-badge frame modes (`G04W` 2-badge 2bpp, `GH4W` 2-badge 22×11 4bpp, `G01W` 4-badge 1bpp). Battery-powered receivers select **`VIDEO WALL`** directly from the top-level menu (or switch remotely via USB `GWAL`), default to **`#2`**, show a breathing `WALL #N` idle screen until frames arrive, and flash a ~2 s centered `#N` pill when switching positions with **KEY1** / **KEY2**.
+  - **ALOHA slot auto-negotiation:** no manual `#2/#3/...` button tapping needed — the TX broadcasts `JOIN_OPEN` (`GWC! cmd=6`), unassigned badges reply after a random backoff (`JOIN_REQ` → CDC `WJ <epoch> <mac12> <rssi>`), and the host assigns unique slots via `GWA!` (`JOIN_ASSIGN`), converging in ~0.45–0.85 s.
+  - **Sequential one-at-a-time webcam fiducial auto-mapper ([tools/wall_mapper.py](tools/wall_mapper.py)):** lights **one badge slot at a time** (`GWC! cmd=4 arg=slot` for ALL-ON, `arg=slot|0x80` for TL orientation marker) with max-channel RGB diff, a `1200 ms` default dwell, **8-frame rolling-shutter peak burst capture** (`median` dark ref + 2nd-highest pixel across 8 distinct frames to defeat 78 Hz scan gaps), and two-wave RF retransmits so mixed-color/mixed-brightness badges never wash each other out and empty slots with uniform glare (`conf < 0.25`) are rejected. Available both in the GUI (**`Calibrate Wall`** → **`Auto-Assign`** / **`Assign + Cal`** / **`Run Calibration`**) and via CLI:
+    ```bash
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/wall_mapper.py --auto-assign --badges 4
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/wall_mapper.py --auto-assign --calibrate --badges 4 --camera /dev/video2
+    ```
+    *(Pass `--parallel` for the faster simultaneous 8-step 5-bit ID mode.)*
 
-![Koi Pond demo across 3 badges](assets/koi-pond-demo.webp)
-
-![RF Video Wall demo across 3 badges](assets/wall-demo.webp)
+  ![Ripple shader mapped across 4 arbitrarily rotated mixed-color badges](assets/ripple-wall-demo.webp)
 
 | Mode | KEY1 (tap) | KEY2 (tap) | KEY1 (hold) | KEY2 (hold) |
 |---|---|---|---|---|
 | `ARC` | Flip facing edge | Synced plasma surge | — | Back to menu |
 | `KOI POND` | Move **UP** in stack | Move **DOWN** in stack | Drop synced water ripple | Back to menu |
-| `OPTICAL` | Become **SCANNER** (demotes peer to **DISPLAY** via `role_ver`) / toggle back to **DISPLAY** | **Calibrate** baseline (600 ms pull-away grace on scanner; remote calibrate request when pressed on display) | — | Back to menu |
-| `WALL` | Next position (`#2 → #3 → … → #8 → #1`) | Previous position | — | Back to menu |
+| `OPT DEMO` | Become **SCANNER** (demotes peer to **DISPLAY** via `role_ver`) / toggle back to **DISPLAY** | **Calibrate** baseline (600 ms pull-away grace on scanner; remote calibrate request when pressed on display) | — | Back to menu |
+| `VIDEO WALL` | Next position (`#2 → #3 → … → #32 → #1`) | Previous position | — | Back to menu |
 
-*(Note: because the beacon payload is 15 bytes with `slot_ver`, flash all Koi badges with the same firmware build so they parse each other's beacons.)*
+*(Note: flash all Koi/Wall badges with the same firmware build so they match RF channel, PHY, and packet formats.)*
 
 ---
 
@@ -245,19 +272,18 @@ Badges run standalone on battery, locking animation clocks strictly to the lowes
 Automatically appears when USB is connected or `CHARGE_STT` goes active (driven from `common_tasks` with zero extra TMOS tasks). Displays a 64-level grayscale battery casing, 18-column sub-pixel progress bar with an animated charging shimmer wave (steady breathing glow when full), pulsing `3×6` lightning bolt while charging, and live percentage (`font3x5`).
 
 - **Persists while connected:** automatically exits back to normal playback when power is disconnected (~0.8 s debounce), or short-press **KEY1** / **KEY2** to dismiss anytime; long-press **KEY2** to open the menu.
-- Any incoming USB upload or live stream (`G64A`, `G64F`, `G64W`, `G16A`, `G16F`, `G16W`, `GWAL`, `wang`) dismisses the screen and takes over immediately.
+- Any incoming USB upload or live stream (`G64A`, `G64F`, `G64W`, `G16A`, `G16F`, `G16W`, `G04W`, `GH4W`, `G01W`, `GWAL`, `GWC!`, `GWA!`, `wang`) dismisses the screen and takes over immediately.
 - Unplugging resets the dismissed flag so plugging back in later brings the screen up again.
 
 ---
 
-### 7. Bluetooth Security & Legacy Modes (USB, Menu & Legacy 1-Bit)
+### 7. On-Badge Menu & Legacy USB 1-Bit Compatibility
 
-Everything needed for upstream compatibility remains available:
+All phone BLE connectivity (`BT-PAIRING`, `SECURITY`, GATT services, `ngctrl`, and `DOWNLOAD` mode) has been stripped out to shrink the binary (~83 KB, −65%) and free ~8.8 KB of SRAM. The radio runs purely in WCH proprietary `RF_PHY` mode for badge-to-badge demos.
 
-- **BLE & 1-bit USB uploads:** compatible with the [Badge Magic app](https://github.com/fossasia/badgemagic-app), [led-name-badge-ls32](https://github.com/fossasia/led-name-badge-ls32), `tools/badge.py`, and raw `wang` messages over USB HID or CDC (`/dev/ttyACM0`). Sending a legacy `wang` message cleanly switches the display back from 64-level grayscale to 1-bit mode.
-  - **Bluetooth security lockdown:** connectable BLE advertising and all GATT writes (`wang` messages and `NG` commands) are **disabled by default** and accepted **only** while inside the on-badge `BT-PAIRING` menu entry. `BT-PAIRING` stays open until a transfer completes or you exit manually; exiting or finishing a transfer immediately disables advertising and drops any active connection (wired USB uploads remain available anytime).
-- **On-badge menu:** hold **KEY2** (wait for menu; holding past ~2.2 s enters bootloader mode) to access `ANIMATION`, `BT-PAIRING`, `GAMES` (`ARC`, `KOI POND`, `OPTICAL`, `WALL`), `SECURITY` (BLE PIN), and `OFF`. *(Upstream `CLOCK MODE` and classic games `SNAKE`, `FLAPPY`, and `PONG` were removed to free SRAM and TMOS task slots for the double-buffered 64-level PWM engine.)*
-- **Boot-time charging & version readout:** on boot with `ble_always_on = 0`, the badge shows the legacy battery indicator and abbreviated firmware version tag. Version is also exposed via BLE Device Information (`0x180A`/`0x2A26`) and the USB serial string descriptor.
+- **Wired USB 1-bit uploads:** raw `wang` messages over USB HID or CDC (`/dev/ttyACM0`, `tools/badge.py`) still work and cleanly switch the display back from 64-level grayscale to 1-bit mode.
+- **On-badge menu:** hold **KEY2** (holding past ~2.2 s enters bootloader mode) to access **`VIDEO WALL`**, **`KOI POND`**, **`ANIMATION`**, **`EXTRAS`** (`ARC`, `OPT DEMO`), and **`OFF`**. (The menu automatically returns to your active animation after 10 s of inactivity.)
+- **Boot-time version readout:** abbreviated firmware version tag is also exposed via the USB serial string descriptor.
 
 ---
 
@@ -269,13 +295,18 @@ All custom grayscale/control commands travel over the USB CDC-ACM bulk OUT endpo
 |---|---|---|---|
 | Persistent 6-bit animation | `G64A` | `16 + N × 365` bytes (max `31,744 B`, `N <= 86`) | Streams to Data-Flash (`0x0000..0x7BFF`), atomically commits magic at offset `0`, replies `G16A OK\n` or `G16A ERR\n`. |
 | Live 6-bit RAM frame | `G64F` | `4 + 363 = 367` bytes | Sent in ≤64 B chunks; queued out of `USB_IRQHandler`, unpacked in main loop, latched at vsync. No flash writes. |
-| Multi-badge wall frame (6-bit) | `G64W` | `4 + 3 + 363 = 370` bytes (`"G64W"` + `u8 slot` + `u8 seq` + `u8 flags` + 6bpp frame) | `slot 0` displays locally on USB badge `#1`; `slot 1..7` transmits **2 packets (`187 B` + `186 B`)** over **BLE Coded `S2` `RF_PHY`** (`"RFWL"`, ch 23 / `2452 MHz`, 2-tick gap). Receivers commit immediately on the second packet. |
-| Multi-badge wall frame (4-bit) | `G16W` | `4 + 3 + 242 = 249` bytes (`"G16W"` + `u8 slot` + `u8 seq` + `u8 flags` + 4bpp frame) | `slot 0` displays locally on USB badge `#1`; `slot 1..7` transmits **1 single `247 B` packet** over **BLE Coded `S2` `RF_PHY`** (`"RFWL"`, ch 23 / `2452 MHz`). Used automatically for `16/4/3-lvl` GUI modes; receivers commit immediately. |
-| Wall mode & RF control | `GWAL` | `8` bytes (`"GWAL"` + `u8 slot` + `u8 phy` + `u8 ch` + `u8 flags`) | `slot 0..7` switches into `WALL` RX on that slot (`0xFE` reconfigures TX radio only, `0xFF` exits to menu). `phy`: `0=1M`, `1=2M`, `2=S8`, `3=S2`, `0xFF`=unchanged; `ch`: `0..39` or `0xFF`; `flags` bits `0..3` = gap ticks (`1..15`), bit `4` (`0x10`) = blank RX LEDs. Replies `GWAL OK\n`. |
+| Multi-badge wall frame (6-bit) | `G64W` | `4 + 3 + 363 = 370` bytes (`"G64W"` + `u8 slot` + `u8 seq` + `u8 flags` + 6bpp frame) | `slot 0` displays locally on Hybrid TX (`#1`) or forwards over RF in Dedicated TX; `slot 1..31` transmits **2 packets (`187 B` + `186 B`)** over **Coded `S2` `RF_PHY`** (`"RFWL"`, ch 23 / `2452 MHz`, 2-tick gap). Receivers commit immediately on the second packet. |
+| Multi-badge wall frame (4-bit) | `G16W` | `4 + 3 + 242 = 249` bytes (`"G16W"` + `u8 slot` + `u8 seq` + `u8 flags` + 4bpp frame) | `slot 0` displays locally on Hybrid TX (`#1`) or forwards over RF in Dedicated TX; `slot 1..31` transmits **1 single `247 B` packet** over **Coded `S2` `RF_PHY`** (`"RFWL"`, ch 23 / `2452 MHz`). Used automatically for `16/4/3-lvl` GUI modes; receivers commit immediately. |
+| Packed wall frame (2× 2bpp) | `G04W` | `7 + 242 = 249` bytes (`"G04W"` + `u8 seq` + `u8 s0` + `u8 s1` + `2 × 121 B`) | Packs 2 badges (4-level grayscale each) into a single RF packet (`0xC0`). |
+| Packed wall frame (2× 22×11 4bpp) | `GH4W` | `7 + 242 = 249` bytes (`"GH4W"` + `u8 seq` + `u8 s0` + `u8 s1` + `2 × 121 B`) | Packs 2 badges (horizontal 2×, 16-level grayscale each) into a single RF packet (`0xC2`). |
+| Packed wall frame (4× 1bpp) | `G01W` | `9 + 242 = 251` bytes (`"G01W"` + `u8 seq` + `u8 s0..s3` + `242 B`) | Packs 4 badges (1-bit each) into a single RF packet (`0xC1`). |
+| Wall mode & RF control | `GWAL` | `8` bytes (`"GWAL"` + `u8 slot` + `u8 phy` + `u8 ch` + `u8 flags`) | `slot 0..31` switches into `WALL` RX on that slot; `0xFC` enters `KOI POND` (Coded `S2`, ch 10); `0xFD` enters Dedicated TX (blanks LEDs, forwards all slots); `0xFE` enters Hybrid TX (starts TX radio); `0xFF` exits to menu. `phy`: `0=1M`, `1=2M`, `2=S8`, `3=S2`, `0xFF`=unchanged; `ch`: `0..39` or `0xFF`; `flags` bits `0..3` = gap ticks (`1..15`), bit `4` (`0x10`) = blank RX LEDs. Replies `GWAL OK\n`. |
+| Broadcast fiducial / control | `GWC!` | `10` bytes (`"GWC!"` + `u8 seq` + `u8 cmd` + `u8 arg` + `u8 next_ch` + `u8 next_phy` + `u8 repeat`) | Broadcasts `0xC3` control packet: `cmd=0` resume wall, `cmd=1` all ON, `cmd=2` TL marker, `cmd=3` 5-bit ID (`arg=0..4`) / dark (`arg=7`), `cmd=4` single-slot highlight (`arg=slot` ALL-ON, `arg=slot|0x80` TL marker), `cmd=5` OTA ch/PHY switch, `cmd=6` ALOHA `JOIN_OPEN` (`arg=epoch`). Replies `GWC OK\n`. |
+| ALOHA slot assignment | `GWA!` | `13` bytes (`"GWA!"` + `u8 seq` + `u8 epoch` + `u8 slot` + `u8 mac[6]` LE) | Broadcasts `0xC5` `JOIN_ASSIGN` to assign a discovered badge MAC (reported over CDC as `WJ <epoch> <mac12hex> <rssi>\n`). Replies `GWA OK\n`. |
 | Persistent 4-bit animation | `G16A` | `16 + N × 244` bytes (max `31,744 B`, `N <= 130`) | Backwards-compatible 4bpp upload to Data-Flash (`0x0000..0x7BFF`), mapped onto the 64-level scale, replies `G16A OK\n` or `G16A ERR\n`. |
 | Live 4-bit RAM frame | `G16F` | `4 + 242 = 246` bytes | Backwards-compatible 4bpp live frame queued out of `USB_IRQHandler`, mapped onto the 64-level scale, latched at vsync. No flash writes. |
 | Bootloader jump | `G16BOOT!` | `8` bytes (exact packet, when no `G64A`/`G16A` upload is active) | Schedules `jump_to_bootloader()` in 30 ms, disconnects USB, erases Code-Flash block 0 from RAM, and resets into WCH USB ISP (`4348:55e0`). |
-| Live diagnostics | `G16STAT?` | `8` bytes (exact packet, when no `G64A`/`G16A` upload is active) | Replies with BLE/RF link, power, mode, `ARC` autoranging, and `WALL` frame telemetry: `BL m=... n=... s=... rssi=... mac=... disc=... adv=... all=... bl=... chg=... usb=... bat=... mode=... cact=... rng=... p=... wf=...\n` (live `rssi=` and delivered frame counter `wf=` active in `WALL` mode). |
+| Live diagnostics | `G16STAT?` | `8` bytes (exact packet, when no `G64A`/`G16A` upload is active) | Replies with RF link, power, mode, `ARC` autoranging, and `VIDEO WALL` frame telemetry: `BL m=... n=... s=... rssi=... mac=... disc=... adv=... all=... bl=... chg=... usb=... bat=... mode=... cact=... rng=... p=... wf=...\n` (live `rssi=` and delivered frame counter `wf=` active in `VIDEO WALL` mode). |
 | Optical decay scan | `G16D` | `10` bytes (`G16D` + `u8 flags` + `u8 chg_us/10` + `u32 max_val`) | Experimental pure-optical reverse-bias sweep across all 22 bottom-row zones; replies `DEC4` + `u16 count(22)` + `u8 flags` + `u8 chg_us/10` + `22 × u32` readings. Visualized live with `PYTHONDONTWRITEBYTECODE=1 python3 tools/decay_viz.py --delta`. |
 
 ### `G64A` / `G16A` Binary Layout
@@ -304,7 +335,7 @@ All custom grayscale/control commands travel over the USB CDC-ACM bulk OUT endpo
 - **RISC-V Toolchain:** [MRS_Toolchain_Linux_x64_V1.92](https://github.com/ch32-riscv-ug/MounRiver_Studio_Community_miror/releases/download/1.92-toolchain/MRS_Toolchain_Linux_x64_V1.92.tar.xz)
 - **Flasher:** [wchisp](https://github.com/ch32-rs/wchisp) (plus `sudo cp tools/50-led-badge.rules /etc/udev/rules.d/ && sudo udevadm control --reload` on Linux)
 - **Host Python tools:** Python 3, `pyserial`, `Pillow`
-- **Webcam GUI extras:** `numpy`, `tkinter`, and `ffmpeg` (V4L2 support)
+- **Webcam GUI & auto-mapper extras:** `numpy`, `scipy`, `tkinter`, `ffmpeg` (V4L2 support), and `v4l-utils` (`v4l2-ctl` for manual exposure locking)
 
 ### Building the Firmware
 
@@ -323,7 +354,7 @@ Other upstream build flags (always run `make clean` when switching flags):
 
 ### Running the Simulator Tests
 
-The repo includes a PC simulator (`simulator/`) with both a badge-heap build and a guarded-heap build (46 tests covering menus, power/off-log, button timing, `G64A`/`G64F` + `G16A`/`G16F` grayscale vsync/deferred-unpack, `G64W` / `G16W` / `GWAL` / `WALL` multi-badge RF bridge & slot filtering, `G16BOOT!`, multi-badge BLE link modes, experimental `OPTICAL` `RF_PHY` role handoff/calibration/localization, and the 64-level USB charging screen):
+The repo includes a PC simulator (`simulator/`) with both a badge-heap build and a guarded-heap build (38 tests covering menus, power/off-log, button timing, `G64A`/`G64F` + `G16A`/`G16F` grayscale vsync/deferred-unpack, `G64W`/`G16W`/`G04W`/`GH4W`/`G01W`/`GWAL`/`GWC!`/`GWA!` 32-slot `VIDEO WALL` RF bridge, Dedicated TX, fiducials & ALOHA auto-negotiation, `G16BOOT!`, `RF_PHY` link modes including `KOI POND`, experimental `OPT DEMO` role handoff/calibration/localization, and the 64-level USB charging screen):
 
 ```bash
 make -C simulator test

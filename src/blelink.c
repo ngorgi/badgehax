@@ -17,6 +17,7 @@
 #define EVT_BEACON_TICK  (1 << 1)
 #define EVT_OPT_SCAN     (1 << 2)
 #define EVT_WALL_COMMIT  (1 << 3)
+#define EVT_WALL_JOIN_TX (1 << 4)
 
 #define FRAME_PERIOD_MS  (33)   /* ~30 FPS */
 #define BEACON_PERIOD_MS (100)  /* refresh ADV payload every 100 ms */
@@ -214,13 +215,21 @@ static uint8_t  wall_slot = 1; /* default #2 (slot 0 is USB TX badge #1) */
 static uint8_t  wall_rx_buf[GS64_FRAME_BYTES];
 static uint8_t  wall_rx_seq = 0;
 static uint8_t  wall_rx_mask = 0;
-static uint8_t  wall_rx_is4 = 0;
+static uint8_t  wall_rx_fmt = 0; /* 0=6bpp, 1=4bpp, 2=2bpp, 3=h4bpp, 4=1bpp */
 static volatile uint8_t wall_commit_now = 0;
 static uint8_t  wall_has_signal = 0;
 static uint32_t wall_last_rx_ms = 0;
 static uint8_t  wall_hud_timer = 0;
 static uint8_t  wall_blank_leds = 0;
 static uint32_t wall_rx_frames = 0;
+static volatile uint8_t wall_fiducial_cmd = 0;
+static volatile uint8_t wall_fiducial_arg = 0;
+static volatile uint8_t wall_ota_pending = 0;
+static volatile uint8_t wall_ota_ch = 0xFF;
+static volatile uint8_t wall_ota_phy = 0xFF;
+static volatile uint8_t wall_joined_epoch = 0;
+static volatile uint8_t wall_join_req_epoch = 0;
+static volatile uint8_t wall_join_hud_pending = 0;
 
 static void set_max(uint8_t buf[LED_ROWS][LED_COLS], int x, int y, int v)
 {
@@ -1234,28 +1243,55 @@ static void draw_wall_str_3x5(uint8_t buf[LED_ROWS][LED_COLS], const char *s, in
 
 static void wall_overlay_slot_hud(uint8_t buf[LED_ROWS][LED_COLS], uint8_t slot)
 {
-	char txt[3];
-	txt[0] = '#';
-	txt[1] = (char)('1' + (slot % BLELINK_WALL_MAX_SLOTS));
-	txt[2] = '\0';
+	char txt[4];
+	int num = (int)(slot % BLELINK_WALL_MAX_SLOTS) + 1;
+	int nlen = 0;
+	txt[nlen++] = '#';
+	if (num >= 10)
+		txt[nlen++] = (char)('0' + (num / 10));
+	txt[nlen++] = (char)('0' + (num % 10));
+	txt[nlen] = '\0';
+	int x0 = (num >= 10) ? 14 : 16;
+	int x1 = (num >= 10) ? 29 : 27;
 	/* Dim a centered pill behind "#N" for crisp readability over video */
 	for (int y = 2; y <= 8; y++) {
-		for (int x = 16; x <= 27; x++)
+		for (int x = x0; x <= x1; x++)
 			buf[y][x] >>= 2;
 	}
-	draw_wall_str_3x5(buf, txt, 18, 3, 63);
+	draw_wall_str_3x5(buf, txt, x0 + 2, 3, 63);
 }
 
-static __attribute__((noinline)) void wall_commit_with_hud(const uint8_t *px, uint8_t is4)
+static __attribute__((noinline)) void wall_commit_with_hud(const uint8_t *px, uint8_t fmt)
 {
 	uint8_t buf[LED_ROWS][LED_COLS];
 	uint8_t *dst = &buf[0][0];
-	if (is4) {
+	if (fmt == GS_WALL_FMT_4BPP) {
 		for (int i = 0; i < GS_FRAME_BYTES; i++) {
 			uint8_t b = px[i];
 			dst[i * 2 + 0] = gs4_to_64(b & 0x0Fu);
 			dst[i * 2 + 1] = gs4_to_64((b >> 4) & 0x0Fu);
 		}
+	} else if (fmt == GS_WALL_FMT_2BPP) {
+		for (int i = 0; i < 121; i++) {
+			uint8_t b = px[i];
+			dst[i * 4 + 0] = (uint8_t)((b & 0x03u) * 21u);
+			dst[i * 4 + 1] = (uint8_t)(((b >> 2) & 0x03u) * 21u);
+			dst[i * 4 + 2] = (uint8_t)(((b >> 4) & 0x03u) * 21u);
+			dst[i * 4 + 3] = (uint8_t)(((b >> 6) & 0x03u) * 21u);
+		}
+	} else if (fmt == GS_WALL_FMT_H4BPP) {
+		for (int i = 0; i < 121; i++) {
+			uint8_t b = px[i];
+			uint8_t v0 = gs4_to_64(b & 0x0Fu);
+			uint8_t v1 = gs4_to_64((b >> 4) & 0x0Fu);
+			dst[i * 4 + 0] = v0;
+			dst[i * 4 + 1] = v0;
+			dst[i * 4 + 2] = v1;
+			dst[i * 4 + 3] = v1;
+		}
+	} else if (fmt == GS_WALL_FMT_1BPP) {
+		for (int i = 0; i < LED_ROWS * LED_COLS; i++)
+			dst[i] = (px[i >> 3] & (1u << (i & 7))) ? 63u : 0u;
 	} else {
 		for (int i = 0; i < (LED_ROWS * LED_COLS) / 4; i++) {
 			const uint8_t *s = px + i * 3;
@@ -1270,14 +1306,20 @@ static __attribute__((noinline)) void wall_commit_with_hud(const uint8_t *px, ui
 	gs_commit_levels64(dst);
 }
 
-static void wall_unpack_and_commit(const uint8_t *px, uint8_t is4, uint8_t overlay_hud)
+static void wall_unpack_and_commit(const uint8_t *px, uint8_t fmt, uint8_t overlay_hud)
 {
 	if (overlay_hud) {
-		wall_commit_with_hud(px, is4);
+		wall_commit_with_hud(px, fmt);
 		return;
 	}
-	if (is4)
+	if (fmt == GS_WALL_FMT_4BPP)
 		gs_commit_packed_frame(px);
+	else if (fmt == GS_WALL_FMT_2BPP)
+		gs_commit_packed2_frame(px);
+	else if (fmt == GS_WALL_FMT_H4BPP)
+		gs_commit_packed_half4_frame(px);
+	else if (fmt == GS_WALL_FMT_1BPP)
+		gs_commit_packed1_frame(px);
 	else
 		gs_commit_packed64_frame(px);
 }
@@ -1301,16 +1343,21 @@ static __attribute__((noinline)) void render_wall_idle(uint8_t buf[LED_ROWS][LED
 	buf[LED_ROWS - 2][0] = (uint8_t)pulse;
 	buf[LED_ROWS - 2][LED_COLS - 1] = (uint8_t)pulse;
 
-	char txt[8];
-	txt[0] = 'W';
-	txt[1] = 'A';
-	txt[2] = 'L';
-	txt[3] = 'L';
-	txt[4] = ' ';
-	txt[5] = '#';
-	txt[6] = (char)('1' + (wall_slot % BLELINK_WALL_MAX_SLOTS));
-	txt[7] = '\0';
-	draw_wall_str_3x5(buf, txt, 8, 3, 63);
+	char txt[9];
+	int num = (int)(wall_slot % BLELINK_WALL_MAX_SLOTS) + 1;
+	int p = 0;
+	txt[p++] = 'W';
+	txt[p++] = 'A';
+	txt[p++] = 'L';
+	txt[p++] = 'L';
+	if (num < 10)
+		txt[p++] = ' ';
+	txt[p++] = '#';
+	if (num >= 10)
+		txt[p++] = (char)('0' + (num / 10));
+	txt[p++] = (char)('0' + (num % 10));
+	txt[p] = '\0';
+	draw_wall_str_3x5(buf, txt, 6, 3, 63);
 }
 
 static void render_and_submit(void);
@@ -1321,8 +1368,8 @@ static void wall_change_slot(int delta)
 	wall_rx_mask = 0;
 	wall_commit_now = 0;
 	wall_hud_timer = WALL_HUD_FRAMES;
-	if (wall_has_signal)
-		wall_unpack_and_commit(wall_rx_buf, wall_rx_is4, 1);
+	if (wall_has_signal && wall_fiducial_cmd == 0)
+		wall_unpack_and_commit(wall_rx_buf, wall_rx_fmt, 1);
 	else
 		render_and_submit();
 }
@@ -1368,7 +1415,7 @@ static void koi_move_slot(uint8_t move_up)
 
 	ble_link_pkt_t pkt;
 	build_beacon(&pkt);
-	ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+	ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
 }
 
 static void on_key1_long(void)
@@ -1385,7 +1432,7 @@ static void on_key1_long(void)
 	spawn_ripple(rx, ry);
 	ble_link_pkt_t pkt;
 	build_beacon(&pkt);
-	ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+	ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
 }
 
 static void on_key1(void)
@@ -1460,11 +1507,38 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 		return events ^ EVT_OPT_SCAN;
 	}
 
+	if (events & EVT_WALL_JOIN_TX) {
+		if (active_mode == BLELINK_WALL &&
+		    wall_join_req_epoch != 0 &&
+		    wall_join_req_epoch != wall_joined_epoch) {
+			ble_rf_wall_rx_send_join(wall_join_req_epoch, my_mac);
+		}
+		return events ^ EVT_WALL_JOIN_TX;
+	}
+
 	if (events & EVT_WALL_COMMIT) {
-		if (active_mode == BLELINK_WALL && wall_commit_now) {
-			wall_commit_now = 0;
-			if (!wall_blank_leds)
-				wall_unpack_and_commit(wall_rx_buf, wall_rx_is4, wall_hud_timer > 0);
+		if (active_mode == BLELINK_WALL) {
+			if (wall_ota_pending) {
+				uint8_t ch = wall_ota_ch;
+				uint8_t phy = wall_ota_phy;
+				wall_ota_pending = 0;
+				ble_rf_wall_config(phy, ch, 0);
+				ble_rf_wall_start(0);
+			}
+			if (wall_join_hud_pending) {
+				wall_join_hud_pending = 0;
+				if (!wall_blank_leds)
+					render_and_submit();
+			}
+			if (wall_commit_now) {
+				wall_commit_now = 0;
+				if (!wall_blank_leds) {
+					if (wall_fiducial_cmd != 0)
+						gs_commit_fiducial_frame(wall_fiducial_cmd, wall_fiducial_arg, wall_slot);
+					else
+						wall_unpack_and_commit(wall_rx_buf, wall_rx_fmt, wall_hud_timer > 0);
+				}
+			}
 		}
 		return events ^ EVT_WALL_COMMIT;
 	}
@@ -1475,10 +1549,10 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 			sim_tick++;
 			if (wall_hud_timer > 0) {
 				wall_hud_timer--;
-				if (!wall_blank_leds && wall_has_signal && !wall_commit_now)
-					wall_unpack_and_commit(wall_rx_buf, wall_rx_is4, wall_hud_timer > 0);
+				if (!wall_blank_leds && wall_has_signal && !wall_commit_now && wall_fiducial_cmd == 0)
+					wall_unpack_and_commit(wall_rx_buf, wall_rx_fmt, wall_hud_timer > 0);
 			}
-			if (wall_has_signal && (sim_ms - wall_last_rx_ms) > WALL_TIMEOUT_MS)
+			if (wall_has_signal && wall_fiducial_cmd == 0 && (sim_ms - wall_last_rx_ms) > WALL_TIMEOUT_MS)
 				wall_has_signal = 0;
 			if (!wall_blank_leds && !wall_has_signal)
 				render_and_submit();
@@ -1534,10 +1608,7 @@ static uint16_t ble_link_task(tmosTaskID task_id, uint16_t events)
 			} else {
 				ble_link_pkt_t pkt;
 				build_beacon(&pkt);
-				if (active_mode == BLELINK_ARC)
-					ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
-				else
-					ble_link_radio_update((const uint8_t *)&pkt, sizeof(pkt));
+				ble_rf_link_update((const uint8_t *)&pkt, sizeof(pkt));
 			}
 			tmos_start_task(link_taskid, EVT_BEACON_TICK, MS_TO_TMOS(BEACON_PERIOD_MS));
 		}
@@ -1618,13 +1689,21 @@ void ble_link_start(uint8_t mode)
 	wall_slot = 1; /* default #2 (slot 0 is USB TX badge #1) */
 	wall_rx_seq = 0;
 	wall_rx_mask = 0;
-	wall_rx_is4 = 0;
+	wall_rx_fmt = GS_WALL_FMT_6BPP;
 	wall_commit_now = 0;
 	wall_has_signal = 0;
 	wall_last_rx_ms = 0;
 	wall_hud_timer = 0;
 	wall_blank_leds = 0;
 	wall_rx_frames = 0;
+	wall_fiducial_cmd = 0;
+	wall_fiducial_arg = 0;
+	wall_ota_pending = 0;
+	wall_ota_ch = 0xFF;
+	wall_ota_phy = 0xFF;
+	wall_joined_epoch = 0;
+	wall_join_req_epoch = 0;
+	wall_join_hud_pending = 0;
 
 	fb_grayscale = 0; /* load first frame directly into fb/fb_bcm */
 	render_and_submit();
@@ -1646,7 +1725,8 @@ void ble_link_start(uint8_t mode)
 		if (mode == BLELINK_ARC)
 			ble_rf_link_start((const uint8_t *)&pkt, sizeof(pkt));
 		else
-			ble_link_radio_start((const uint8_t *)&pkt, sizeof(pkt));
+			/* KOI POND: Coded S2 (500 kbps FEC) RF_PHY on ch 10 (2424 MHz) */
+			ble_rf_link_start_cfg((const uint8_t *)&pkt, sizeof(pkt), 3u, 10u, 0x52464B4Fu, 128u);
 	}
 
 	if (link_taskid != INVALID_TASK_ID) {
@@ -1683,18 +1763,22 @@ void ble_link_stop(void)
 	opt_remote_cal_pending = 0;
 	wall_commit_now = 0;
 	wall_blank_leds = 0;
+	wall_fiducial_cmd = 0;
+	wall_ota_pending = 0;
+	wall_joined_epoch = 0;
+	wall_join_req_epoch = 0;
+	wall_join_hud_pending = 0;
 	if (link_taskid != INVALID_TASK_ID) {
 		tmos_stop_task(link_taskid, EVT_FRAME_TICK);
 		tmos_stop_task(link_taskid, EVT_BEACON_TICK);
 		tmos_stop_task(link_taskid, EVT_OPT_SCAN);
 		tmos_stop_task(link_taskid, EVT_WALL_COMMIT);
+		tmos_stop_task(link_taskid, EVT_WALL_JOIN_TX);
 	}
 	if (was_mode == BLELINK_WALL)
 		ble_rf_wall_stop();
-	else if (was_mode == BLELINK_ARC || was_mode == BLELINK_OPTICAL)
-		ble_rf_link_stop();
 	else
-		ble_link_radio_stop();
+		ble_rf_link_stop();
 	memset(peers, 0, sizeof(peers));
 	total_units = 1;
 	base_slot = 0;
@@ -1848,20 +1932,21 @@ void ble_link_wall_on_rx(int8_t rssi, const uint8_t *payload, uint8_t len)
 	strongest_rssi = rssi;
 
 	uint8_t kind = (uint8_t)((payload[2] >> 6) & 0x03u);
-	uint8_t slot = (uint8_t)(payload[2] & 0x0Fu);
+	uint8_t slot = (uint8_t)(payload[2] & 0x1Fu);
 	uint8_t seq  = payload[3];
 
 	if (kind == 0) {
 		if (len < WALL_HALF0_LEN || slot != wall_slot)
 			return;
-		if (seq != wall_rx_seq || wall_rx_is4) {
+		if (seq != wall_rx_seq || wall_rx_fmt != GS_WALL_FMT_6BPP) {
 			wall_rx_seq = seq;
 			wall_rx_mask = 0;
-			wall_rx_is4 = 0;
+			wall_rx_fmt = GS_WALL_FMT_6BPP;
 		}
 		memcpy(wall_rx_buf, payload + WALL_HDR_BYTES, WALL_HALF0_BYTES);
 		wall_rx_mask |= 0x01u;
 		if (wall_rx_mask == 0x03u) {
+			wall_fiducial_cmd = 0;
 			wall_has_signal = 1;
 			wall_last_rx_ms = sim_ms;
 			wall_rx_frames++;
@@ -1872,14 +1957,15 @@ void ble_link_wall_on_rx(int8_t rssi, const uint8_t *payload, uint8_t len)
 	} else if (kind == 1) {
 		if (len < WALL_HALF1_LEN || slot != wall_slot)
 			return;
-		if (seq != wall_rx_seq || wall_rx_is4) {
+		if (seq != wall_rx_seq || wall_rx_fmt != GS_WALL_FMT_6BPP) {
 			wall_rx_seq = seq;
 			wall_rx_mask = 0;
-			wall_rx_is4 = 0;
+			wall_rx_fmt = GS_WALL_FMT_6BPP;
 		}
 		memcpy(wall_rx_buf + WALL_HALF0_BYTES, payload + WALL_HDR_BYTES, WALL_HALF1_BYTES);
 		wall_rx_mask |= 0x02u;
 		if (wall_rx_mask == 0x03u) {
+			wall_fiducial_cmd = 0;
 			wall_has_signal = 1;
 			wall_last_rx_ms = sim_ms;
 			wall_rx_frames++;
@@ -1894,13 +1980,145 @@ void ble_link_wall_on_rx(int8_t rssi, const uint8_t *payload, uint8_t len)
 		memcpy(wall_rx_buf, payload + WALL_HDR_BYTES, WALL_4BPP_BYTES);
 		wall_rx_seq = seq;
 		wall_rx_mask = 0x03u;
-		wall_rx_is4 = 1;
+		wall_rx_fmt = GS_WALL_FMT_4BPP;
+		wall_fiducial_cmd = 0;
 		wall_has_signal = 1;
 		wall_last_rx_ms = sim_ms;
 		wall_rx_frames++;
 		wall_commit_now = 1;
 		if (link_taskid != INVALID_TASK_ID)
 			tmos_set_event(link_taskid, EVT_WALL_COMMIT);
+	} else {
+		/* kind == 3: packed multi-badge frames & broadcast fiducial/control commands */
+		uint8_t sub = (uint8_t)(payload[2] & 0x3Fu);
+		if (sub == 0) {
+			/* 2-badge 2bpp (248 B) */
+			if (len < 248)
+				return;
+			int match = -1;
+			if (payload[4] == wall_slot) match = 0;
+			else if (payload[5] == wall_slot) match = 1;
+			if (match < 0)
+				return;
+			memcpy(wall_rx_buf, payload + 6 + match * 121, 121);
+			wall_rx_seq = seq;
+			wall_rx_mask = 0x03u;
+			wall_rx_fmt = GS_WALL_FMT_2BPP;
+			wall_fiducial_cmd = 0;
+			wall_has_signal = 1;
+			wall_last_rx_ms = sim_ms;
+			wall_rx_frames++;
+			wall_commit_now = 1;
+			if (link_taskid != INVALID_TASK_ID)
+				tmos_set_event(link_taskid, EVT_WALL_COMMIT);
+		} else if (sub == 2) {
+			/* 2-badge 22x11 4bpp (248 B) */
+			if (len < 248)
+				return;
+			int match = -1;
+			if (payload[4] == wall_slot) match = 0;
+			else if (payload[5] == wall_slot) match = 1;
+			if (match < 0)
+				return;
+			memcpy(wall_rx_buf, payload + 6 + match * 121, 121);
+			wall_rx_seq = seq;
+			wall_rx_mask = 0x03u;
+			wall_rx_fmt = GS_WALL_FMT_H4BPP;
+			wall_fiducial_cmd = 0;
+			wall_has_signal = 1;
+			wall_last_rx_ms = sim_ms;
+			wall_rx_frames++;
+			wall_commit_now = 1;
+			if (link_taskid != INVALID_TASK_ID)
+				tmos_set_event(link_taskid, EVT_WALL_COMMIT);
+		} else if (sub == 1) {
+			/* 4-badge 1bpp (250 B) */
+			if (len < 250)
+				return;
+			int match = -1;
+			for (int k = 0; k < 4; k++) {
+				if (payload[4 + k] == wall_slot) {
+					match = k;
+					break;
+				}
+			}
+			if (match < 0)
+				return;
+			const uint8_t *bits = payload + 8;
+			int base = match * 484;
+			memset(wall_rx_buf, 0, 61);
+			for (int i = 0; i < 484; i++) {
+				int sb = base + i;
+				if (bits[sb >> 3] & (1u << (sb & 7)))
+					wall_rx_buf[i >> 3] |= (uint8_t)(1u << (i & 7));
+			}
+			wall_rx_seq = seq;
+			wall_rx_mask = 0x03u;
+			wall_rx_fmt = GS_WALL_FMT_1BPP;
+			wall_fiducial_cmd = 0;
+			wall_has_signal = 1;
+			wall_last_rx_ms = sim_ms;
+			wall_rx_frames++;
+			wall_commit_now = 1;
+			if (link_taskid != INVALID_TASK_ID)
+				tmos_set_event(link_taskid, EVT_WALL_COMMIT);
+		} else if (sub == 3) {
+			/* Broadcast fiducial/control command (8 B) */
+			if (len < 8)
+				return;
+			uint8_t cmd = payload[4];
+			uint8_t arg = payload[5];
+			if (cmd <= 4) {
+				wall_fiducial_cmd = cmd;
+				wall_fiducial_arg = arg;
+				if (cmd == 0) {
+					wall_has_signal = 0;
+					wall_commit_now = 0;
+				} else {
+					wall_has_signal = 1;
+					wall_last_rx_ms = sim_ms;
+					wall_commit_now = 1;
+				}
+				if (link_taskid != INVALID_TASK_ID)
+					tmos_set_event(link_taskid, EVT_WALL_COMMIT);
+			} else if (cmd == 5) {
+				wall_ota_ch = payload[6];
+				wall_ota_phy = payload[7];
+				wall_ota_pending = 1;
+				if (link_taskid != INVALID_TASK_ID)
+					tmos_set_event(link_taskid, EVT_WALL_COMMIT);
+			} else if (cmd == 6) {
+				/* ALOHA JOIN_OPEN: pick random backoff and send JOIN_REQ if not joined */
+				uint8_t epoch = payload[5];
+				if (epoch != 0 && epoch != wall_joined_epoch) {
+					wall_join_req_epoch = epoch;
+					uint32_t d = (uint32_t)(((tmos_rand() ^ my_mac[0] ^ (my_mac[1] << 3)) & 0xBFu) + 24u);
+					if (link_taskid != INVALID_TASK_ID)
+						tmos_start_task(link_taskid, EVT_WALL_JOIN_TX, d);
+				}
+			}
+		} else if (sub == 5) {
+			/* ALOHA JOIN_ASSIGN (12 B): ['W','L',0xC5,seq,epoch,slot,mac[6]] */
+			if (len < 12)
+				return;
+			uint8_t epoch = payload[4];
+			uint8_t assigned_slot = payload[5];
+			if (memcmp(payload + 6, my_mac, 6) == 0) {
+				wall_slot = (uint8_t)(assigned_slot % BLELINK_WALL_MAX_SLOTS);
+				wall_joined_epoch = epoch;
+				wall_join_req_epoch = 0;
+				if (link_taskid != INVALID_TASK_ID)
+					tmos_stop_task(link_taskid, EVT_WALL_JOIN_TX);
+				wall_rx_mask = 0;
+				wall_fiducial_cmd = 0;
+				wall_has_signal = 0;
+				wall_commit_now = 0;
+				wall_hud_timer = WALL_HUD_FRAMES;
+				wall_join_hud_pending = 1;
+				if (link_taskid != INVALID_TASK_ID)
+					tmos_set_event(link_taskid, EVT_WALL_COMMIT);
+			}
+		}
 	}
 }
 

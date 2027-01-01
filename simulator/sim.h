@@ -9,14 +9,13 @@
 #include "data.h"
 #include "gsanim.h"
 #include "legacyctrl.h"
-#include "ngctrl.h"
 #include "offlog.h"
 
 #include "hardware.h"
 #include "heap.h"
 
 /* From main.c of the firmware */
-enum { MENU, NORMAL, DOWNLOAD, GAME, CHARGING, POWER_OFF };
+enum { MENU, NORMAL, GAME, CHARGING, POWER_OFF };
 extern volatile uint16_t fb[LED_COLS];
 extern volatile uint8_t grey_fb[2][LED_ROWS * LED_COLS];
 extern volatile uint8_t grey_front;
@@ -34,7 +33,7 @@ extern int failures;
 enum { TAP = 150, HOLD = 700 };
 void press(volatile bool *key, int ms);
 void start(void);                 // boots and shows the badge its KEY1
-void open_entry(int entry);       // from the display, 0 is ANIMATION and 5 is OFF
+void open_entry(int entry);       // from the display, 0 is VIDEO WALL and 4 is OFF
 
 /* Runs a part of a test in a process of its own, so that the badge starts again with
  * the flash as it is. The test itself must not let the firmware run then. */

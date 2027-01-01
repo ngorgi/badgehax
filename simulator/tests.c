@@ -5,7 +5,7 @@
 #include "decaydiag.h"
 
 /* Entries of the menu */
-enum { ENTRY_ANIMATION, ENTRY_PAIRING, ENTRY_GAMES, ENTRY_SECURITY, ENTRY_OFF };
+enum { ENTRY_WALL, ENTRY_KOI, ENTRY_ANIMATION, ENTRY_EXTRAS, ENTRY_OFF };
 
 /* Boots with picture 1 on the display */
 static void start_with_message(void)
@@ -40,13 +40,16 @@ static void menu(void)
 	run(3000);
 	check(mode == NORMAL && shows(1), "after 10 s the message is back by itself");
 
-	open_entry(ENTRY_ANIMATION);
-	run(1000);
-	check(mode == NORMAL && shows(1), "holding KEY2 opens an entry");
+	open_entry(ENTRY_WALL);
+	check(mode == GAME && ble_link_active() == BLELINK_WALL, "holding KEY2 opens VIDEO WALL");
 	press(&key2, HOLD);
+	check(mode == MENU && ble_link_active() == BLELINK_NONE, "holding KEY2 exits to menu");
 	press(&key1, HOLD);
-	run(1000);
-	check(mode == NORMAL && shows(1), "holding KEY1 does so too");
+	check(mode == GAME && ble_link_active() == BLELINK_WALL, "holding KEY1 opens an entry too");
+	press(&key2, HOLD);
+	check(mode == MENU && ble_link_active() == BLELINK_NONE, "back to menu");
+	run(11000);
+	check(mode == NORMAL && shows(1), "idle menu returns to message");
 
 	press(&key2, HOLD);
 	run(8000);
@@ -57,37 +60,12 @@ static void menu(void)
 	check(mode == NORMAL, "and then the menu closes");
 }
 
-static void pairing(void)
-{
-	start_with_message();
-	check(!seen.advertising, "Bluetooth is off by default");
-	check(send(still(2)) != 0, "BLE message rejected outside BT-PAIRING");
-	check(command("02 00") != 0, "BLE command rejected outside BT-PAIRING");
-	check(shows(1), "display unchanged after rejected BLE writes");
-
-	open_entry(ENTRY_PAIRING);
-	check(mode == DOWNLOAD && seen.advertising, "BT-PAIRING opens and enables Bluetooth");
-	run(15000);
-	check(mode == DOWNLOAD && seen.advertising, "BT-PAIRING stays open until used or exited");
-
-	check(send(still(2)) == 0, "a message is accepted in BT-PAIRING");
-	run(2000);
-	check(mode == NORMAL && shows(2) && !seen.advertising,
-			"message displayed and Bluetooth turns off automatically");
-	check(send(still(1)) != 0, "BLE message rejected again after transfer completes");
-
-	open_entry(ENTRY_PAIRING);
-	check(mode == DOWNLOAD && seen.advertising, "BT-PAIRING re-opens");
-	press(&key2, HOLD);
-	check(mode == MENU && !seen.advertising, "leaving BT-PAIRING turns Bluetooth off");
-}
-
 static void games(void)
 {
 	bool steady = true;
 
 	start_with_message();
-	open_entry(ENTRY_GAMES);
+	open_entry(ENTRY_EXTRAS);
 	press(&key2, HOLD);
 	run(400);
 	check(mode == GAME && ble_link_active() == BLELINK_ARC, "ARC runs");
@@ -97,46 +75,38 @@ static void games(void)
 		run(500);
 		steady &= mode == NORMAL && shows(2);
 	}
-	check(steady, "a message ends the game and stays on the display");
+	check(steady, "a message ends the mode and stays on the display");
 
-	for (int game = 0; game < 4; game++) {
-		if (game == 0)
-			open_entry(ENTRY_GAMES);
-		else
-			press(&key2, HOLD); /* already in MENU with cursor on GAMES */
-		for (int i = 0; i < game; i++)
-			press(&key2, TAP);
-		press(&key2, HOLD);
-		check(mode == GAME, "game runs");
-		press(&key2, HOLD);
-		check(mode == MENU && ble_link_active() == BLELINK_NONE, "holding KEY2 exits game to menu");
-	}
-}
-
-static void pin(void)
-{
-	uint8_t packet[16] = "0000";
-	bool unlocked = false;
-
-	start();
-	open_entry(ENTRY_SECURITY);
-	press(&key2, TAP); // the arrow starts at DISABLE, the current state
+	// Top-level VIDEO WALL and KOI POND
+	open_entry(ENTRY_WALL);
+	check(mode == GAME && ble_link_active() == BLELINK_WALL, "VIDEO WALL runs");
 	press(&key2, HOLD);
-	check(badge_cfg.ble_security == 1, "SECURITY is on");
+	check(mode == MENU && ble_link_active() == BLELINK_NONE, "holding KEY2 exits VIDEO WALL to menu");
 
-	run(12000);
-	open_entry(ENTRY_PAIRING);
-	run(20000);
-	check(mode == DOWNLOAD && seen.advertising, "the PIN stays on the display");
-	check(send(still(1)) != 0, "a message without the PIN is rejected");
-	check(legacy_ble_rx(packet, 16) != 0, "0000 is not the PIN");
-	for (int i = 0; i < 10000 && !unlocked; i++) {
-		snprintf((char *)packet, sizeof(packet), "%04d", i);
-		unlocked = legacy_ble_rx(packet, 16) == 0;
-	}
-	check(unlocked && send(still(1)) == 0, "with the PIN the message is accepted");
-	run(2000);
-	check(shows(1) && !seen.advertising, "and displayed, Bluetooth turns off again");
+	press(&key2, TAP); /* cursor moves from WALL (0) to KOI POND (1) */
+	press(&key2, HOLD);
+	check(mode == GAME && ble_link_active() == BLELINK_KOI, "KOI POND runs");
+	press(&key2, HOLD);
+	check(mode == MENU && ble_link_active() == BLELINK_NONE, "holding KEY2 exits KOI POND to menu");
+
+	// ANIMATION returns directly to message display
+	press(&key2, TAP); /* cursor moves from KOI POND (1) to ANIMATION (2) */
+	press(&key2, HOLD);
+	run(500);
+	check(mode == NORMAL && shows(2), "ANIMATION returns to display");
+
+	// Extras submenu: ARC (0), OPT DEMO (1)
+	open_entry(ENTRY_EXTRAS);
+	press(&key2, HOLD); /* enter ARC */
+	check(mode == GAME && ble_link_active() == BLELINK_ARC, "extras demo runs");
+	press(&key2, HOLD);
+	check(mode == MENU && ble_link_active() == BLELINK_NONE, "holding KEY2 exits extras demo to menu");
+	press(&key2, HOLD); /* re-enter EXTRAS submenu */
+	press(&key2, TAP);
+	press(&key2, HOLD); /* enter OPT DEMO */
+	check(mode == GAME && ble_link_active() == BLELINK_OPTICAL, "extras demo runs");
+	press(&key2, HOLD);
+	check(mode == MENU && ble_link_active() == BLELINK_NONE, "holding KEY2 exits extras demo to menu");
 }
 
 /* Power ---------------------------------------------------------------------------- */
@@ -278,105 +248,6 @@ static void off_and_on(void)
 	next_start(just_starts);
 	next_start(goes_off);
 	next_start(key1_held_very_long);
-	next_start(disturbed);
-	next_start(key1_held);
-}
-
-/* Without Bluetooth always on the badge starts with the menu, and keys already count
- * while it shows the charging level */
-static void goes_off_from_menu(void)
-{
-	start_with_message();
-	open_entry(ENTRY_PAIRING);
-	check(command("04 00 00") == 0 && command("06") == 0, "Bluetooth is not always on");
-	switch_off();
-	run(100);
-	check(seen.power_off, "the badge goes off");
-}
-
-static void comes_on_with_menu(void)
-{
-	board.charging = turn == 1;
-	key1 = true;
-	run(3000);
-	board.charging = false;
-	run(3000);
-	key1 = false;
-	run(1000);
-	check(mode == MENU && pixels() > 0, "it starts with the menu, KEY1 has not opened anything");
-}
-
-static void on_with_menu(void)
-{
-	next_start(goes_off_from_menu);
-	next_start(disturbed);
-	next_start(comes_on_with_menu);
-}
-
-static void log_is_right(void)
-{
-	static const uint8_t what[] = { 0xA1, 0xA2, 0xA2, 0xA3 }, keys[] = { 0, 0, 1, 1 };
-	char hex[16];
-
-	board.off_seconds = 100000;
-	key1_held();
-	open_entry(ENTRY_PAIRING);
-	for (int i = 0; i < 4; i++) {
-		sprintf(hex, "08 04 %02x", i);
-		check(command(hex) == 0 && seen.data_len == 8, "the badge tells an entry of the log");
-		check(seen.data[0] == what[i] && seen.data[2] == keys[i], "with what happened");
-		check(seen.data[1] == 5, "and the kind of reset");
-		check(*(uint32_t *)&seen.data[4] == (i == 0 ? 0 : 100000), "and the time");
-	}
-	check(command("08 04 04") == 0xFF && !seen.data_len, "there are no more entries");
-	check(command("08 04 ff") == 0xFF && command("08 04") == 0xFE, "nonsense is rejected");
-}
-
-static void disturbed_after_a_day(void)
-{
-	board.off_seconds = 99998;
-	disturbed();
-}
-
-static void key1_touched_after_a_day(void)
-{
-	board.off_seconds = 99999;
-	key1_touched();
-}
-
-static void off_log(void)
-{
-	next_start(goes_off);
-	next_start(disturbed_after_a_day);
-	next_start(key1_touched_after_a_day);
-	next_start(log_is_right);
-}
-
-/* More wake-ups than there is space for */
-static void off_log_full(void)
-{
-	next_start(goes_off);
-	for (int i = 0; i < 40; i++)
-		next_start(disturbed);
-	next_start(key1_held);
-	next_start(just_starts);
-	next_start(goes_off);
-	next_start(disturbed);
-	next_start(key1_held);
-}
-
-static void goes_off_by_command(void)
-{
-	start_with_message();
-	open_entry(ENTRY_PAIRING);
-	command("01 00");
-	run(100);
-	check(seen.power_off && seen.rtc_set == 1, "the badge goes off, the time starts at 0");
-}
-
-static void off_by_command(void)
-{
-	next_start(goes_off_by_command);
 	next_start(disturbed);
 	next_start(key1_held);
 }
@@ -621,47 +492,6 @@ static void oversized(void)
 	check(shows(2), "a normal message works afterwards");
 }
 
-static void streaming(void)
-{
-	char frame[200] = "03";
-	bool steady = true;
-
-	start_with_message();
-	open_entry(ENTRY_PAIRING);
-	check(command("02 00") == 0, "streaming on");
-	for (int x = 0; x < LED_COLS; x++)
-		strcat(frame, "5505");
-	check(command(frame) == 0, "frame accepted");
-	for (int i = 0; i < 30; i++) {
-		run(500);
-		steady &= (fb[7] & 0x7FF) == 0x555;
-	}
-	check(steady, "it stays for 15 s, the menu does not get in the way");
-	check(command("02 01") == 0, "streaming off");
-	run(1000);
-	check(shows(1) && !seen.advertising, "the message is back and Bluetooth is off");
-}
-
-/* Settings --------------------------------------------------------------------------- */
-
-static void settings(void)
-{
-	start_with_message();
-	open_entry(ENTRY_PAIRING);
-	check(command("08 01 03") == 0 && command("06") == 0, "brightness 3 saved");
-	check(command("08 01 01") == 0 && command("06") == 0, "brightness 1 saved over it");
-	data_write_highscore(42);
-}
-
-static void settings_after_restart(void)
-{
-	start();
-	check(badge_cfg.led_brightness == 1, "brightness is 1 after a restart");
-	check(data_read_highscore() == 42, "the high score is still there");
-	check(badge_cfg.ble_always_on == 1, "Bluetooth stays on");
-	check(shows(1), "the message is back after a restart");
-}
-
 /* Keys -------------------------------------------------------------------------------- */
 
 static void quick_taps(void)
@@ -802,16 +632,6 @@ static void find_key1_after_restart(void)
 	check(mode == MENU && pixels() != before, "KEY1 is still known after a restart");
 }
 
-static void key1_query(void)
-{
-	board.pin = 13;
-	run(4000);
-	open_entry(ENTRY_PAIRING);
-	check(command("08 02") == 0x7F, "KEY1 is not known");
-	press(&key1, TAP);
-	check(command("08 02") == 13, "it is on PA13 and active low");
-}
-
 static void key1_held_at_start(void)
 {
 	key1 = true;
@@ -863,25 +683,6 @@ static void key1_with_noise(void)
 	run(4000);
 	press(&key1, TAP);
 	check(badge_cfg.key1_pin == 13, "a noisy pin does not get in the way");
-}
-
-/* The wrong pin was saved and looks pressed all the time */
-static void key1_wrong(void)
-{
-	board.pin = 13;
-	board.tied_low[0] = 1u << 6;
-	run(4000);
-	badge_cfg.key1_pin = 6;
-	badge_cfg.key1_high = 0;
-	btn_key1_set(6, 0);
-	send_usb(still(1));
-	run(15000);
-	check(shows(1), "the message is displayed anyway");
-	open_entry(ENTRY_PAIRING);
-	check(command("08 03") == 0 && command("08 02") == 0x7F, "the pin can be forgotten");
-	run(6000);
-	press(&key1, TAP);
-	check(command("08 02") == 13, "then KEY1 is found");
 }
 
 static void key1_stuck(void)
@@ -1002,9 +803,9 @@ static void grayscale_anim(void)
 
 	press(&key2, HOLD);
 	check(mode == MENU && fb_grayscale == 0, "menu switches back to 1-bit mode");
-	press(&key2, HOLD);
+	run(11000);
 	check(mode == NORMAL && fb_grayscale == 1 && (shows_gs(0) || shows_gs(1) || shows_gs(2)),
-			"returning to animation resumes 4-bit grayscale mode");
+			"menu idle timeout resumes 4-bit grayscale animation");
 
 	// Oversized G16A header (>130 frames) must be rejected without corrupting stored animation
 	gs_anim_hdr_t bad = {
@@ -1185,8 +986,8 @@ static void ble_link_modes(void)
 
 	start_with_message();
 
-	// 1. Enter ARC from Games submenu (index 0)
-	open_entry(ENTRY_GAMES);
+	// 1. Enter ARC from Extras submenu (index 0)
+	open_entry(ENTRY_EXTRAS);
 	press(&key2, HOLD);
 	check(mode == GAME && ble_link_active() == BLELINK_ARC && fb_grayscale == 1 &&
 	      seen.ble_rf_active && !seen.ble_link_active,
@@ -1230,14 +1031,13 @@ static void ble_link_modes(void)
 	      ble_link_active() == BLELINK_NONE && fb_grayscale == 0,
 			"leaving ARC stops RF_PHY radio and restores 1-bit mode");
 
-	// 2. Enter KOI POND from Games submenu (index 1; menu_cursor is already on GAMES)
-	press(&key2, HOLD);
-	press(&key2, TAP);
+	// 2. Enter KOI POND from top-level menu (cursor is on EXTRAS = 3 -> tap KEY1 twice to KOI POND = 1)
+	press(&key1, TAP);
+	press(&key1, TAP);
 	press(&key2, HOLD);
 	check(mode == GAME && ble_link_active() == BLELINK_KOI && fb_grayscale == 1 &&
-	      seen.ble_link_active && !seen.ble_rf_active,
-			"KOI POND starts in 4-bit grayscale with BLE link radio active");
-	check(send(still(2)) != 0, "BLE GATT writes rejected during KOI POND");
+	      seen.ble_rf_active && !seen.ble_link_active,
+			"KOI POND starts in 64-level grayscale with Coded S2 RF_PHY active");
 	check(ble_link_unit_count() == 1 && ble_link_my_slot() == 0,
 			"KOI POND starts solo (11x44)");
 	check(!ble_link_id_overlay_active(),
@@ -1356,8 +1156,8 @@ static void ble_link_modes(void)
 			"peer timeout does not re-trigger ID overlay");
 
 	press(&key2, HOLD);
-	check(mode == MENU && !seen.ble_link_active && fb_grayscale == 0,
-			"leaving KOI POND stops BLE link radio and restores 1-bit mode");
+	check(mode == MENU && !seen.ble_rf_active && !seen.ble_link_active && fb_grayscale == 0,
+			"leaving KOI POND stops RF_PHY radio and restores 1-bit mode");
 }
 
 static void ble_link_optical(void)
@@ -1368,10 +1168,9 @@ static void ble_link_optical(void)
 	decay_sim_reset();
 	start_with_message();
 
-	// 1. Enter Games -> OPTICAL (index 2)
-	open_entry(ENTRY_GAMES);
-	for (int i = 0; i < 2; i++)
-		press(&key2, TAP);
+	// 1. Enter Extras -> OPT DEMO (index 1)
+	open_entry(ENTRY_EXTRAS);
+	press(&key2, TAP);
 	press(&key2, HOLD);
 	check(mode == GAME && ble_link_active() == BLELINK_OPTICAL && fb_grayscale == 1 &&
 	      seen.ble_rf_active && !seen.ble_link_active && !ble_link_opt_is_scanner(),
@@ -1615,10 +1414,7 @@ static void wall_mode(void)
 	pack_wall_4bpp(px4_1, 7);
 
 	start();
-	open_entry(ENTRY_GAMES);
-	for (int i = 0; i < 3; i++)
-		press(&key2, TAP);
-	press(&key2, HOLD);
+	open_entry(ENTRY_WALL);
 	run(60);
 	check(mode == GAME && ble_link_active() == BLELINK_WALL, "WALL mode starts");
 	check(ble_link_wall_slot() == 1 && seen.wall_rf_active && !seen.wall_rf_is_tx,
@@ -1698,6 +1494,238 @@ static void wall_mode(void)
 	      "GWAL 0xFF exits WALL mode back to MENU");
 }
 
+static void wall_packed_and_fiducial(void)
+{
+	start();
+
+	// 1. GWAL enters 32-slot WALL RX at slot 19 (#20)
+	uint8_t gwal_s19[8] = { 'G', 'W', 'A', 'L', 19, 0xFF, 0xFF, 0 };
+	check(legacy_usb_rx(gwal_s19, sizeof(gwal_s19)) == 0, "GWAL slot 19 accepted");
+	run(40);
+	check(mode == GAME && ble_link_active() == BLELINK_WALL && ble_link_wall_slot() == 19,
+	      "GWAL supports 32-slot addressing (#20 / index 19)");
+	run(2500); // expire HUD overlay
+
+	// 2. Receive 2-badge 2bpp (0xC0) matching second slot (19)
+	uint8_t pkt2[248];
+	memset(pkt2, 0, sizeof(pkt2));
+	pkt2[0] = 'W'; pkt2[1] = 'L'; pkt2[2] = 0xC0; pkt2[3] = 5;
+	pkt2[4] = 4; pkt2[5] = 19;
+	for (int i = 0; i < 121; i++)
+		pkt2[6 + 121 + i] = (uint8_t)(((i * 4 + 0) & 3u) | (((i * 4 + 1) & 3u) << 2) |
+		                              (((i * 4 + 2) & 3u) << 4) | (((i * 4 + 3) & 3u) << 6));
+	ble_link_wall_on_rx(-70, pkt2, sizeof(pkt2));
+	run(20);
+	bool ok2 = true;
+	for (int i = 0; i < 484; i++)
+		if (grey_fb[grey_front][i] != (uint8_t)((i & 3u) * 21u))
+			ok2 = false;
+	check(ok2, "WALL RX unpacks 2-badge 2bpp packet for slot 19");
+
+	// 3. Receive 2-badge 22x11 4bpp (0xC2) matching first slot (19)
+	uint8_t pkth[248];
+	memset(pkth, 0, sizeof(pkth));
+	pkth[0] = 'W'; pkth[1] = 'L'; pkth[2] = 0xC2; pkth[3] = 6;
+	pkth[4] = 19; pkth[5] = 20;
+	for (int i = 0; i < 121; i++)
+		pkth[6 + i] = (uint8_t)(((i * 2) & 15u) | (((i * 2 + 1) & 15u) << 4));
+	ble_link_wall_on_rx(-70, pkth, sizeof(pkth));
+	run(20);
+	bool okh = true;
+	for (int i = 0; i < 242; i++) {
+		uint8_t exp = gs4_to_64((uint8_t)(i & 15u));
+		if (grey_fb[grey_front][i * 2] != exp || grey_fb[grey_front][i * 2 + 1] != exp)
+			okh = false;
+	}
+	check(okh, "WALL RX unpacks 2-badge 22x11 4bpp packet");
+
+	// 4. Receive 4-badge 1bpp (0xC1) matching k=2 (slot 19)
+	uint8_t pkt1[250];
+	memset(pkt1, 0, sizeof(pkt1));
+	pkt1[0] = 'W'; pkt1[1] = 'L'; pkt1[2] = 0xC1; pkt1[3] = 7;
+	pkt1[4] = 1; pkt1[5] = 2; pkt1[6] = 19; pkt1[7] = 25;
+	for (int i = 0; i < 484; i++) {
+		if ((i & 3) == 0) {
+			int sb = 2 * 484 + i;
+			pkt1[8 + (sb >> 3)] |= (uint8_t)(1u << (sb & 7));
+		}
+	}
+	ble_link_wall_on_rx(-70, pkt1, sizeof(pkt1));
+	run(20);
+	bool ok1 = true;
+	for (int i = 0; i < 484; i++)
+		if (grey_fb[grey_front][i] != ((i & 3) == 0 ? 63u : 0u))
+			ok1 = false;
+	check(ok1, "WALL RX unpacks 4-badge 1bpp packet for k=2");
+
+	// 5. Fiducial broadcast commands on RX (slot 19 -> ID 20 = 0b10100)
+	uint8_t fcmd[8] = { 'W', 'L', 0xC3, 1, 1, 0, 0xFF, 0xFF };
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+	check(grey_fb[grey_front][0] == 63 && grey_fb[grey_front][483] == 63,
+	      "fiducial cmd=1 turns all LEDs ON");
+	fcmd[4] = 2; // top-left quadrant
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+	check(grey_fb[grey_front][0] == 63 && grey_fb[grey_front][16] == 0 &&
+	      grey_fb[grey_front][5 * 44] == 0,
+	      "fiducial cmd=2 lights only top-left quadrant");
+	fcmd[4] = 3; fcmd[5] = 2; // bit 2 of ID 20 (0b10100) is 1
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+	check(grey_fb[grey_front][0] == 63, "fiducial cmd=3 bit2=1 for slot 19 (ID 20)");
+	fcmd[5] = 0; // bit 0 of ID 20 is 0
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+	check(grey_fb[grey_front][0] == 0, "fiducial cmd=3 bit0=0 for slot 19 (ID 20)");
+	fcmd[4] = 4; fcmd[5] = 19; // highlight slot 19
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+	check(grey_fb[grey_front][0] == 63, "fiducial cmd=4 highlights matching slot 19");
+	fcmd[5] = 19 | 0x80; // single-slot TL marker on slot 19
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+	check(grey_fb[grey_front][0] == 63 && grey_fb[grey_front][8 * LED_COLS + 20] == 0,
+	      "fiducial cmd=4 with 0x80 lights TL marker only on slot 19");
+	fcmd[5] = 20 | 0x80; // non-matching slot with TL marker
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+	check(grey_fb[grey_front][0] == 0, "fiducial cmd=4 with 0x80 blanks non-matching slot");
+	fcmd[5] = 18;
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+	check(grey_fb[grey_front][0] == 0, "fiducial cmd=4 blanks non-matching slot");
+	fcmd[4] = 0; // resume
+	ble_link_wall_on_rx(-70, fcmd, sizeof(fcmd));
+	run(20);
+
+	// 6. Dedicated TX mode (GWAL 0xFD) forwards slot 0 over RF instead of displaying locally
+	uint8_t gwal_dtx[8] = { 'G', 'W', 'A', 'L', 0xFD, 0xFF, 0xFF, 0 };
+	check(legacy_usb_rx(gwal_dtx, sizeof(gwal_dtx)) == 0, "GWAL 0xFD accepted");
+	run(40);
+	check(seen.wall_rf_active && seen.wall_rf_is_tx && ble_link_active() == BLELINK_NONE,
+	      "GWAL 0xFD enters Dedicated TX mode");
+	seen.wall_tx_count = 0;
+	uint8_t g04[GS04_WALL_PACKET_SIZE];
+	memcpy(g04, GS04_WALL_MAGIC, 4);
+	g04[4] = 9; g04[5] = 0; g04[6] = 1;
+	memset(g04 + 7, 0xFF, 242);
+	for (int at = 0; at < (int)sizeof(g04); at += 64) {
+		int chunk = (int)sizeof(g04) - at < 64 ? (int)sizeof(g04) - at : 64;
+		check(legacy_usb_rx(g04 + at, chunk) == 0, "G04W USB chunk accepted");
+	}
+	run(30);
+	check(seen.wall_tx_count == 1 && seen.wall_last_fmt == 2 &&
+	      seen.wall_last_slots[0] == 0 && seen.wall_last_slots[1] == 1 &&
+	      grey_fb[grey_front][0] == 0,
+	      "Dedicated TX forwards G04W slot 0 over RF without lighting local LEDs");
+
+	// 7. Hybrid TX (GWAL 0xFE) + GWC! fiducial broadcast + local display on slot 0
+	uint8_t gwal_htx[8] = { 'G', 'W', 'A', 'L', 0xFE, 0xFF, 0xFF, 0 };
+	check(legacy_usb_rx(gwal_htx, sizeof(gwal_htx)) == 0, "GWAL 0xFE accepted");
+	run(30);
+	uint8_t gwc[GS_WALL_CMD_LEN] = { 'G', 'W', 'C', '!', 3, 1, 0, 0xFF, 0xFF, 4 };
+	check(legacy_usb_rx(gwc, sizeof(gwc)) == 0, "GWC! accepted");
+	run(30);
+	check(seen.wall_cmd_count == 1 && seen.wall_last_cmd == 1 && grey_fb[grey_front][0] == 63,
+	      "Hybrid TX broadcasts GWC! cmd=1 and displays locally on #1");
+
+	// 8. G01W & GH4W USB TX bridge
+	seen.wall_tx_count = 0;
+	uint8_t gh4[GSH4_WALL_PACKET_SIZE];
+	memcpy(gh4, GSH4_WALL_MAGIC, 4);
+	gh4[4] = 11; gh4[5] = 0; gh4[6] = 2;
+	memset(gh4 + 7, 0x55, 242);
+	for (int at = 0; at < (int)sizeof(gh4); at += 64) {
+		int chunk = (int)sizeof(gh4) - at < 64 ? (int)sizeof(gh4) - at : 64;
+		check(legacy_usb_rx(gh4 + at, chunk) == 0, "GH4W USB chunk accepted");
+	}
+	run(30);
+	check(seen.wall_tx_count == 1 && seen.wall_last_fmt == 3,
+	      "GH4W USB TX forwards 2-badge 22x11 4bpp over RF");
+
+	seen.wall_tx_count = 0;
+	uint8_t g01[GS01_WALL_PACKET_SIZE];
+	memcpy(g01, GS01_WALL_MAGIC, 4);
+	g01[4] = 12; g01[5] = 0; g01[6] = 1; g01[7] = 2; g01[8] = 3;
+	memset(g01 + 9, 0xAA, 242);
+	for (int at = 0; at < (int)sizeof(g01); at += 64) {
+		int chunk = (int)sizeof(g01) - at < 64 ? (int)sizeof(g01) - at : 64;
+		check(legacy_usb_rx(g01 + at, chunk) == 0, "G01W USB chunk accepted");
+	}
+	run(30);
+	check(seen.wall_tx_count == 1 && seen.wall_last_fmt == 4 &&
+	      seen.wall_last_slots[3] == 3,
+	      "G01W USB TX forwards 4-badge 1bpp over RF");
+}
+
+static void wall_aloha_join(void)
+{
+	extern uint8_t sim_mac[6];
+	uint8_t other_mac[6] = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01 };
+
+	start();
+	// 1. Enter WALL RX (default slot 1 = #2)
+	uint8_t gwal_rx[8] = { 'G', 'W', 'A', 'L', 1, 0xFF, 0xFF, 0 };
+	check(legacy_usb_rx(gwal_rx, sizeof(gwal_rx)) == 0, "GWAL RX accepted");
+	run(40);
+	check(ble_link_active() == BLELINK_WALL && ble_link_wall_slot() == 1,
+	      "WALL RX starts at default slot 1");
+
+	// 2. JOIN_OPEN (epoch 7) triggers ALOHA JOIN_REQ after random backoff
+	uint8_t jopen[8] = { 'W', 'L', 0xC3, 1, 6, 7, 0xFF, 0xFF };
+	ble_link_wall_on_rx(-68, jopen, sizeof(jopen));
+	run(250);
+	check(seen.wall_rx_join_count == 1 && seen.wall_last_rx_join_epoch == 7,
+	      "JOIN_OPEN triggers ALOHA JOIN_REQ for epoch 7");
+
+	// 3. JOIN_ASSIGN for a DIFFERENT MAC is ignored
+	uint8_t jassign[12] = { 'W', 'L', 0xC5, 2, 7, 9, 0,0,0,0,0,0 };
+	memcpy(jassign + 6, other_mac, 6);
+	ble_link_wall_on_rx(-68, jassign, sizeof(jassign));
+	run(30);
+	check(ble_link_wall_slot() == 1, "JOIN_ASSIGN for another MAC is ignored");
+
+	// 4. JOIN_ASSIGN for our MAC updates slot to 5 (#6) and silences same epoch
+	memcpy(jassign + 6, sim_mac, 6);
+	jassign[5] = 5;
+	ble_link_wall_on_rx(-68, jassign, sizeof(jassign));
+	run(30);
+	check(ble_link_wall_slot() == 5, "JOIN_ASSIGN for our MAC sets slot 5 (#6)");
+
+	seen.wall_rx_join_count = 0;
+	ble_link_wall_on_rx(-68, jopen, sizeof(jopen));
+	run(250);
+	check(seen.wall_rx_join_count == 0, "assigned badge stays silent for same epoch");
+
+	// 5. New epoch (8) re-opens discovery
+	jopen[5] = 8;
+	ble_link_wall_on_rx(-68, jopen, sizeof(jopen));
+	run(250);
+	check(seen.wall_rx_join_count == 1 && seen.wall_last_rx_join_epoch == 8,
+	      "new epoch re-opens ALOHA discovery");
+
+	// 6. TX side: GWC! cmd=6 triggers JOIN_OPEN, GWA! triggers JOIN_ASSIGN
+	uint8_t gwal_tx[8] = { 'G', 'W', 'A', 'L', 0xFE, 0xFF, 0xFF, 0 };
+	legacy_usb_rx(gwal_tx, sizeof(gwal_tx));
+	run(30);
+	uint8_t gwc_open[GS_WALL_CMD_LEN] = { 'G', 'W', 'C', '!', 10, 6, 9, 0xFF, 0xFF, 3 };
+	check(legacy_usb_rx(gwc_open, sizeof(gwc_open)) == 0, "GWC! JOIN_OPEN accepted");
+	run(30);
+	check(seen.wall_join_open_count == 1 && seen.wall_last_join_epoch == 9,
+	      "TX forwards GWC! cmd=6 to ble_rf_wall_tx_join_open");
+
+	uint8_t gwa[GS_WALL_ASSIGN_LEN];
+	memcpy(gwa, GS_WALL_ASSIGN_MAGIC, 4);
+	gwa[4] = 11; gwa[5] = 9; gwa[6] = 3;
+	memcpy(gwa + 7, other_mac, 6);
+	check(legacy_usb_rx(gwa, sizeof(gwa)) == 0, "GWA! accepted");
+	run(30);
+	check(seen.wall_join_assign_count == 1 && seen.wall_last_join_slot == 3 &&
+	      memcmp(seen.wall_last_join_mac, other_mac, 6) == 0,
+	      "TX forwards GWA! to ble_rf_wall_tx_join_assign");
+}
+
 static void without_key1(void)
 {
 	run(4000);
@@ -1710,16 +1738,10 @@ static void without_key1(void)
 
 const struct test tests[] = {
 	{ "menu", menu },
-	{ "pairing", pairing },
 	{ "games", games },
-	{ "pin", pin },
 	{ "off_with_key1", off_with_key1 },
 	{ "off_with_key2", off_with_key2 },
 	{ "off_and_on", off_and_on },
-	{ "on_with_menu", on_with_menu, NULL, 2 },
-	{ "off_log", off_log },
-	{ "off_log_full", off_log_full },
-	{ "off_by_command", off_by_command },
 	{ "on_without_key1", on_without_key1 },
 	{ "wrong_key1", wrong_key1 },
 	{ "old_flash", old_flash, NULL, 20 },
@@ -1735,24 +1757,22 @@ const struct test tests[] = {
 	{ "width_41", width_41 },
 	{ "blank_messages", blank_messages },
 	{ "oversized", oversized },
-	{ "streaming", streaming },
-	{ "settings", settings, settings_after_restart },
 	{ "quick_taps", quick_taps },
 	{ "bouncing_key", bouncing_key },
 	{ "find_key1", find_key1, find_key1_after_restart, 44 },
-	{ "key1_query", key1_query },
 	{ "key1_held_at_start", key1_held_at_start },
 	{ "key1_held_long", key1_held_long },
 	{ "key1_on_two_pins", key1_on_two_pins },
 	{ "key1_is_no_cable", key1_is_no_cable },
 	{ "key1_with_noise", key1_with_noise },
-	{ "key1_wrong", key1_wrong },
 	{ "key1_stuck", key1_stuck },
 	{ "grayscale_anim", grayscale_anim, grayscale_anim_after_restart },
 	{ "grayscale_vsync_and_live", grayscale_vsync_and_live },
 	{ "ble_link", ble_link_modes },
 	{ "ble_link_optical", ble_link_optical },
 	{ "wall_mode", wall_mode },
+	{ "wall_packed_and_fiducial", wall_packed_and_fiducial },
+	{ "wall_aloha_join", wall_aloha_join },
 	{ "charging_screen", charging_screen },
 	{ "without_key1", without_key1 },
 	{ 0 },

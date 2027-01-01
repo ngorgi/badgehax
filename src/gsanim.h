@@ -26,10 +26,25 @@
 #define GS64_LIVE_PACKET_SIZE (4 + GS64_FRAME_BYTES)        /* "G64F" + 363-byte 6bpp frame */
 #define GS64_WALL_MAGIC       "G64W"
 #define GS16_WALL_MAGIC       "G16W"
+#define GS04_WALL_MAGIC       "G04W"
+#define GSH4_WALL_MAGIC       "GH4W"
+#define GS01_WALL_MAGIC       "G01W"
+#define GS_WALL_CMD_MAGIC     "GWC!"
+#define GS_WALL_CMD_LEN       (10)
+#define GS_WALL_ASSIGN_MAGIC  "GWA!"
+#define GS_WALL_ASSIGN_LEN    (13)
 #define GS64_WALL_HDR_BYTES   (7)                           /* magic(4) + slot + seq + flags */
 #define GS64_WALL_PACKET_SIZE (GS64_WALL_HDR_BYTES + GS64_FRAME_BYTES) /* 370 bytes */
 #define GS16_WALL_PACKET_SIZE (GS64_WALL_HDR_BYTES + GS_FRAME_BYTES)   /* 249 bytes */
+#define GS04_WALL_PACKET_SIZE (7 + 242)                     /* 249 B: magic(4)+seq+s0+s1+2*121 */
+#define GSH4_WALL_PACKET_SIZE (7 + 242)                     /* 249 B: magic(4)+seq+s0+s1+2*121 */
+#define GS01_WALL_PACKET_SIZE (9 + 242)                     /* 251 B: magic(4)+seq+s0..s3+242 */
 #define GS64_WALL_FLAG_COMMIT (1u << 0)
+#define GS_WALL_FMT_6BPP      (0)
+#define GS_WALL_FMT_4BPP      (1)
+#define GS_WALL_FMT_2BPP      (2)
+#define GS_WALL_FMT_H4BPP     (3)
+#define GS_WALL_FMT_1BPP      (4)
 #define GS_FLASH_MAX_BYTES  (0x7C00)                      /* strictly below offlog @ 0x7C00 */
 #define GS_MAX_FRAMES       ((GS_FLASH_MAX_BYTES - sizeof(gs_anim_hdr_t)) / GS_FRAME_RECORD)
 #define GS64_MAX_FRAMES     ((GS_FLASH_MAX_BYTES - sizeof(gs_anim_hdr_t)) / GS64_FRAME_RECORD)
@@ -73,8 +88,13 @@ void gs_live_discard_pending(void);
 /* Implemented in main.c: unpacks into active or vsync back buffer. */
 void gs_commit_packed_frame(const uint8_t *px);   /* 242-byte 4bpp */
 void gs_commit_packed64_frame(const uint8_t *px); /* 363-byte 6bpp */
+void gs_commit_packed2_frame(const uint8_t *px121);     /* 121-byte 2bpp (4 levels) */
+void gs_commit_packed_half4_frame(const uint8_t *px121);/* 121-byte 22x11 4bpp (horiz 2x) */
+void gs_commit_packed1_frame(const uint8_t *px61);      /* 61-byte 1bpp (484 bits) */
+void gs_commit_fiducial_frame(uint8_t cmd, uint8_t arg, uint8_t slot);
 void gs_commit_levels64(const uint8_t *levels);   /* 484-byte raw 0..63 */
 void gs_wall_packet_received(uint8_t slot, uint8_t seq, uint8_t flags, uint8_t is64, const uint8_t *px);
+void gs_wall_packed_received(uint8_t fmt, uint8_t seq, const uint8_t slots[4], const uint8_t *px);
 
 /* Implemented in main.c: schedules software jump to USB ISP bootloader. */
 void gs_request_bootloader(void);
@@ -84,6 +104,11 @@ void gs_request_stat(void);
 void gs_request_decay(uint8_t flags, uint8_t on_us_div10, uint32_t max_iters);
 /* Implemented in main.c: switches into/out of WALL mode and configures RF parameters. */
 void gs_request_wall_ctrl(uint8_t slot, uint8_t phy, uint8_t channel, uint8_t flags);
+/* Implemented in main.c: broadcasts RF fiducial/control command (GWC!). */
+void gs_request_wall_cmd(uint8_t seq, uint8_t cmd, uint8_t arg,
+                         uint8_t next_ch, uint8_t next_phy, uint8_t repeat);
+/* Implemented in main.c: sends ALOHA JOIN_ASSIGN (GWA!) for a discovered badge MAC. */
+void gs_request_wall_assign(uint8_t seq, uint8_t epoch, uint8_t slot, const uint8_t mac[6]);
 /* Implemented in main.c: blanks all display buffers and stops grayscale refresh. */
 void gs_blank_display(void);
 

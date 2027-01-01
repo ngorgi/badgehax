@@ -143,15 +143,7 @@ struct message *still(int number)
 
 int send(const struct message *m)
 {
-	for (int at = 0; at < m->len; at += LEGACY_TRANSFER_WIDTH) {
-		uint8_t packet[LEGACY_TRANSFER_WIDTH] = { 0 };
-		int left = m->len - at;
-		memcpy(packet, m->data + at, left < (int)sizeof(packet) ? left : (int)sizeof(packet));
-		int error = legacy_ble_rx(packet, sizeof(packet));
-		if (error)
-			return error;
-	}
-	return 0;
+	return send_usb(m);
 }
 
 int send_usb(const struct message *m)
@@ -169,18 +161,8 @@ int send_usb(const struct message *m)
 
 int command(const char *hex)
 {
-	uint8_t bytes[128];
-	unsigned int byte;
-	int count = 0, read;
-
-	while (sscanf(hex, "%2x%n", &byte, &read) == 1) {
-		bytes[count++] = byte;
-		hex += read;
-	}
-	seen.answer = -1;
-	seen.data_len = 0;
-	ng_parse(bytes, count);
-	return seen.answer;
+	(void)hex;
+	return -1;
 }
 
 /* Running the tests ---------------------------------------------------------------- */

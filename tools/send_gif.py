@@ -29,6 +29,12 @@ MAGIC_64 = b"G64A"
 LIVE_MAGIC_64 = b"G64F"
 WALL_MAGIC_64 = b"G64W"
 WALL_MAGIC_16 = b"G16W"
+WALL_MAGIC_04 = b"G04W"
+WALL_MAGIC_H4 = b"GH4W"
+WALL_MAGIC_01 = b"G01W"
+WALL_CTRL_MAGIC = b"GWAL"
+WALL_CMD_MAGIC = b"GWC!"
+WALL_ASSIGN_MAGIC = b"GWA!"
 WALL_FLAG_COMMIT = 0x01
 LEVELS_64 = 64
 MAX_LEVEL_64 = LEVELS_64 - 1         # 63
@@ -218,7 +224,127 @@ def pack_wall_frame_64(slot: int, seq: int, levels: list[int], commit: bool = Fa
 def pack_wall_frame_16(slot: int, seq: int, levels16: list[int], commit: bool = False) -> bytes:
     """Pack 44x11 4-bit levels (0..15) into a 249-byte G16W single-RF-packet wall frame."""
     flags = WALL_FLAG_COMMIT if commit else 0
-    return struct.pack("<4sBBB", WALL_MAGIC_16, slot & 0x0F, seq & 0xFF, flags) + pack_pixels(levels16)
+    return struct.pack("<4sBBB", WALL_MAGIC_16, slot & 0x1F, seq & 0xFF, flags) + pack_pixels(levels16)
+
+
+def _pack_pixels_2bpp(levels4: list[int]) -> bytes:
+    """Pack 484 values (0..3) into 121 bytes, 4 pixels/byte LSB-first."""
+    out = bytearray(121)
+    for i in range(121):
+        base = i * 4
+        out[i] = (
+            (int(levels4[base]) & 0x03)
+            | ((int(levels4[base + 1]) & 0x03) << 2)
+            | ((int(levels4[base + 2]) & 0x03) << 4)
+            | ((int(levels4[base + 3]) & 0x03) << 6)
+        )
+    return bytes(out)
+
+
+def pack_wall_frame_4(
+    seq: int, s0: int, levels4_0: list[int], s1: int, levels4_1: list[int]
+) -> bytes:
+    """Pack two 44x11 2-bit (4-level) frames into a 249-byte G04W packet."""
+    return (
+        struct.pack("<4sBBB", WALL_MAGIC_04, seq & 0xFF, s0 & 0xFF, s1 & 0xFF)
+        + _pack_pixels_2bpp(levels4_0)
+        + _pack_pixels_2bpp(levels4_1)
+    )
+
+
+def _pack_pixels_h4(levels16: list[int]) -> bytes:
+    """Downsample 44x11 -> 22x11 horizontally and pack 4bpp into 121 bytes."""
+    out = bytearray(121)
+    for row in range(ROWS):
+        rbase = row * COLS
+        for pair in range(COLS // 4):
+            c0 = rbase + pair * 4
+            p0 = (int(levels16[c0]) + int(levels16[c0 + 1]) + 1) >> 1
+            p1 = (int(levels16[c0 + 2]) + int(levels16[c0 + 3]) + 1) >> 1
+            out[row * 11 + pair] = (min(15, max(0, p0)) & 0x0F) | (
+                (min(15, max(0, p1)) & 0x0F) << 4
+            )
+    return bytes(out)
+
+
+def pack_wall_frame_h4(
+    seq: int, s0: int, levels16_0: list[int], s1: int, levels16_1: list[int]
+) -> bytes:
+    """Pack two 22x11 4-bit (16-level) frames into a 249-byte GH4W packet."""
+    return (
+        struct.pack("<4sBBB", WALL_MAGIC_H4, seq & 0xFF, s0 & 0xFF, s1 & 0xFF)
+        + _pack_pixels_h4(levels16_0)
+        + _pack_pixels_h4(levels16_1)
+    )
+
+
+def pack_wall_frame_1(seq: int, slots_and_bits: list[tuple[int, list[int]]]) -> bytes:
+    """Pack up to four 44x11 1-bit frames (0/1) into a 251-byte G01W packet."""
+    slots = [0xFF, 0xFF, 0xFF, 0xFF]
+    bits = bytearray(242)
+    for k, (slot, lv1) in enumerate(slots_and_bits[:4]):
+        slots[k] = slot & 0xFF
+        base = k * (ROWS * COLS)
+        for i, v in enumerate(lv1):
+            if v:
+                sb = base + i
+                bits[sb >> 3] |= 1 << (sb & 7)
+    return (
+        struct.pack(
+            "<4sBBBBB", WALL_MAGIC_01, seq & 0xFF, slots[0], slots[1], slots[2], slots[3]
+        )
+        + bytes(bits)
+    )
+
+
+def pack_wall_ctrl(
+    slot: int, phy: int = 0xFF, channel: int = 0xFF, gap_ticks: int = 0, blank_rx: bool = False
+) -> bytes:
+    """Build an 8-byte GWAL control packet (slot 0..31, 0xFD dedicated TX, 0xFE hybrid TX, 0xFF exit)."""
+    flags = (gap_ticks & 0x0F) | (0x10 if blank_rx else 0)
+    return struct.pack(
+        "<4sBBBB", WALL_CTRL_MAGIC, slot & 0xFF, phy & 0xFF, channel & 0xFF, flags
+    )
+
+
+def pack_wall_cmd(
+    seq: int,
+    cmd: int,
+    arg: int = 0,
+    next_ch: int = 0xFF,
+    next_phy: int = 0xFF,
+    repeat: int = 4,
+) -> bytes:
+    """Build a 10-byte GWC! broadcast fiducial/control command packet."""
+    return struct.pack(
+        "<4sBBBBBB",
+        WALL_CMD_MAGIC,
+        seq & 0xFF,
+        cmd & 0xFF,
+        arg & 0xFF,
+        next_ch & 0xFF,
+        next_phy & 0xFF,
+        max(1, min(255, int(repeat))),
+    )
+
+
+def pack_wall_assign(
+    seq: int,
+    epoch: int,
+    slot: int,
+    mac_bytes: bytes,
+) -> bytes:
+    """Build a 13-byte GWA! ALOHA slot assignment packet (raw LE MAC[0..5])."""
+    if len(mac_bytes) != 6:
+        raise ValueError(f"Expected 6-byte MAC, got {len(mac_bytes)} bytes")
+    return struct.pack(
+        "<4sBBB6s",
+        WALL_ASSIGN_MAGIC,
+        seq & 0xFF,
+        epoch & 0xFF,
+        slot & 0xFF,
+        mac_bytes,
+    )
 
 
 def detect_gif_is64(path: Path) -> bool:
@@ -431,9 +557,17 @@ def parse_args() -> argparse.Namespace:
         help="Launch interactive GUI to crop, tune, and stream an arbitrary video file live to the badge (G16F)",
     )
     p.add_argument(
+        "--shader",
+        nargs="?",
+        const="ripple+sweep",
+        default=None,
+        choices=("ripple+sweep", "ripple", "sweep", "interference", "plasma", "spiral", "radar"),
+        help="Launch interactive GUI with a built-in shader demo (default: ripple+sweep)",
+    )
+    p.add_argument(
         "--camera",
-        default="/dev/video0",
-        help="V4L2 webcam device path for --webcam (default: /dev/video0)",
+        default="auto",
+        help="V4L2 webcam device path for --webcam / calibration (default: auto, prefers external USB cam)",
     )
     p.add_argument(
         "--badges",
@@ -442,6 +576,25 @@ def parse_args() -> argparse.Namespace:
         help="Number of stacked badges for --webcam/--video wall mode (1..8, default: 1)",
     )
     p.add_argument("--port", default=None, help="Serial port (default: auto-detect 0416:5020)")
+    p.add_argument("--ports", default=None, help="Comma-separated TX serial ports for Multi-TX")
+    p.add_argument(
+        "--tx-mode",
+        choices=("auto", "G64W", "G16W", "G04W", "GH4W", "G01W"),
+        default="auto",
+        help="RF wall packet format (default: auto)",
+    )
+    p.add_argument(
+        "--phy",
+        choices=("1M", "2M", "S8", "S2"),
+        default="S2",
+        help="RF PHY for wall mode (default: S2)",
+    )
+    p.add_argument("--channel", type=int, default=23, help="RF channel 0..39 (default: 23)")
+    p.add_argument(
+        "--dedicated-tx",
+        action="store_true",
+        help="Run TX dongle(s) without local LED display",
+    )
     p.add_argument(
         "--stream",
         action="store_true",
@@ -496,16 +649,23 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    if args.webcam or args.video is not None:
+    if args.webcam or args.video is not None or args.shader is not None:
         if args.video is not None and not args.video.is_file():
             print(f"Error: video file not found: {args.video}", file=sys.stderr)
             return 2
         import webcam_gui
 
+        ports = [x.strip() for x in args.ports.split(",") if x.strip()] if args.ports else None
         return webcam_gui.run_gui(
             camera=args.camera,
             video=args.video,
+            shader=args.shader,
             port=args.port,
+            ports=ports,
+            tx_mode=args.tx_mode,
+            dedicated_tx=args.dedicated_tx,
+            rf_phy=args.phy,
+            rf_channel=args.channel,
             dither=args.dither or "bayer",
             gamma=args.gamma,
             invert=args.invert,
@@ -517,7 +677,7 @@ def main() -> int:
         args.dither = "none"
 
     if args.gif is None:
-        print("Error: specify a GIF path, --video PATH, or --webcam.", file=sys.stderr)
+        print("Error: specify a GIF path, --video PATH, --webcam, or --shader [NAME].", file=sys.stderr)
         return 2
     if not args.gif.is_file():
         print(f"Error: file not found: {args.gif}", file=sys.stderr)
