@@ -3,3 +3,4 @@ simulator/build/
 *.swp
 __pycache__/
 *.pyc
+wall_layout.json

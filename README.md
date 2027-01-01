@@ -1,13 +1,25 @@
 # badgemagic-firmware (64-Level Grayscale, USB Streaming & RF Video Wall Fork)
 
 > [!CAUTION]
-> **This repository is 100% vibe-coded.**
-> Every single change in this fork — the 64-level (6-bit) grayscale firmware, the camera-calibrated progressive stacked PWM LED driver, the USB CDC-ACM fixes, the custom serial protocols (`G64A`, `G64F`, `G64W`, `G16A`, `G16F`, `G16W`, `G04W`, `GH4W`, `G01W`, `GWAL`, `GWC!`, `GWA!`, `G16BOOT!`, `G16STAT?`, `G16D`), the Python uploader, the webcam/video/shader GUI streamer, the ALOHA slot auto-negotiator & sequential fiducial auto-mapper, the hands-free flasher, the simulator tests, and all 66 sample animations — was generated entirely by AI. **I have not written any of the code myself.**
->
-> Review before flashing, expect rough edges, and **use entirely at your own risk**.
+> **100% vibe-coded:** every modification in this fork (firmware, RF/USB protocols, Python GUI/auto-mapper, simulator tests, and 66 sample GIFs) was generated entirely by AI — review before flashing and **use at your own risk**.
+
+| Auto-Mapped 4-Badge Shader Wall | 30 FPS Wireless RF Video Wall | Standalone RF Koi Pond (4 Badges) |
+| :---: | :---: | :---: |
+| ![Ripple shader mapped across 4 arbitrarily rotated badges](assets/ripple-wall-demo.webp) | ![Video streamed wirelessly across 4 mixed-color badges](assets/video-wall-demo.webp) | ![Standalone RF_PHY Koi Pond across 4 stacked badges](assets/koi-demo.webp) |
 
 > [!NOTE]
-> This is a fork of [fabi160704/badgemagic-firmware](https://github.com/fabi160704/badgemagic-firmware) (branch `b1144c`, documented in [B1144C.md](B1144C.md)), which itself forks [fossasia/badgemagic-firmware](https://github.com/fossasia/badgemagic-firmware). See [CH582.md](CH582.md) for upstream hardware notes ([BadgeBLE.md](BadgeBLE.md) covers upstream BLE, which is removed in this fork).
+> Fork of [fabi160704/badgemagic-firmware](https://github.com/fabi160704/badgemagic-firmware) (`b1144c`, see [B1144C.md](B1144C.md)), itself a fork of [fossasia/badgemagic-firmware](https://github.com/fossasia/badgemagic-firmware). See [CH582.md](CH582.md) for upstream hardware notes ([BadgeBLE.md](BadgeBLE.md) covers upstream BLE, which is removed in this fork).
+
+---
+
+## Under the Hood
+
+What started as a tweak to cheap ~\$5–8 AliExpress **`CH582M` 1-bit name badges** turned into a full stack rewrite:
+
+- **64-level grayscale on a 1-bit charlieplexed matrix:** camera-calibrated 5 mA / 20 mA droop-compensated progressive stacked PWM (~78 Hz, double-buffered vsync) replacing OEM on/off scanning.
+- **BLE stack ripped out (−153 KB flash, +8.8 KB SRAM):** drops phone BLE/GATT/`ngctrl` completely in favor of raw WCH proprietary **`RF_PHY`** — `Coded S2` (500 kbps FEC) for steady 30 FPS video walls & Koi Pond, `2M` for stable ~1 dB RSSI ranging in Arc.
+- **Zero-manual-setup scattered video wall:** toss badges onto a table at any angle — ALOHA auto-assign negotiates unique slots in `< 1 s`, sequential one-at-a-time webcam fiducials locate every badge without cross-color washout, and **8-frame rolling-shutter peak compositing** defeats the 78 Hz LED scan vs. 4 ms camera shutter.
+- **Candid hardware experiment (`OPT DEMO`):** uses the bottom-row charlieplexed LEDs as reverse-biased photodiodes illuminated by neighbor LEDs — genuinely neat, genuinely noisy, documented honestly below.
 
 ---
 
