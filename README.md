@@ -74,13 +74,17 @@ See [CH582.md](CH582.md) and [B1144C.md](B1144C.md) for board photos and pinout 
 
 ## Quick Start: Flash Prebuilt Binary (No Toolchain Needed)
 
-If you have the supported `B1144C_260404` (`CH582M`, 11×44, 2-key USB-C) badge, you can flash the included prebuilt binary directly from a clone — **no compiler or SDK setup required**:
+If you have the supported `B1144C_260404` (`CH582M`, 11×44, 2-key USB-C) badge, you can grab the prebuilt binary either **directly from this repo** ([prebuilt/badgemagic-ch582.bin](prebuilt/badgemagic-ch582.bin)) or from the **[GitHub Releases page](https://github.com/ngorgi/badgehax/releases)** (ready-to-flash zip containing `badgemagic-ch582.bin`, `flash.py`, and the Linux udev rule) — **no compiler or SDK setup required**.
+
+> [!IMPORTANT]
+> Either way, you still need the **[wchisp](https://github.com/ch32-rs/wchisp)** utility installed to perform the actual flash (and `pyserial` for hands-free `G16BOOT!` bootloader entry).
 
 ```bash
+# Option A: clone the repo
 git clone https://github.com/ngorgi/badgehax.git
 cd badgehax
 
-# Install wchisp + Linux udev rule (one-time)
+# Install wchisp (https://github.com/ch32-rs/wchisp) + Linux udev rule (one-time)
 sudo cp tools/50-led-badge.rules /etc/udev/rules.d/ && sudo udevadm control --reload
 # Install Python deps (add numpy, scipy, python3-tk, ffmpeg, and v4l-utils for GUI / webcam auto-mapping)
 pip install pyserial Pillow
@@ -90,6 +94,8 @@ pip install pyserial Pillow
 tools/flash.py prebuilt/badgemagic-ch582.bin
 ```
 
+*(Option B: download and extract the zip from [Releases](https://github.com/ngorgi/badgehax/releases), install `wchisp` and `pyserial`, and run `python3 flash.py badgemagic-ch582.bin`.)*
+
 [prebuilt/badgemagic-ch582.bin](prebuilt/badgemagic-ch582.bin) is built for the 2-key `B1144C_260404` badge. Once flashed, future updates with `tools/flash.py` (or `tools/flash.sh`) enter bootloader mode automatically via `G16BOOT!` — no buttons required.
 
 ### Branches & Tags
@@ -97,6 +103,7 @@ tools/flash.py prebuilt/badgemagic-ch582.bin
 | Ref | Description |
 |---|---|
 | `4bit-grayscale` | Active branch: pure **`RF_PHY`** build (~83 KB flash, +8.8 KB free SRAM — phone BLE/GATT/`ngctrl` removed), 64-level (6-bit) progressive stacked PWM (`G64A`/`G64F`/`G64W` + `G16A`/`G16F`/`G16W` + packed `G04W`/`GH4W`/`G01W`), `GWAL` / `GWC!` / `GWA!` wall control & ALOHA slot auto-negotiation, sequential per-slot webcam fiducial auto-mapper (`tools/wall_mapper.py`), `KOI POND` migrated to Coded `S2` `RF_PHY` (ch 10 / 2424 MHz), 32-slot `WALL` on Coded `S2` (ch 23 / 2452 MHz, Hybrid & Dedicated TX), `G16BOOT!` flashing with `--all`/`--watch`, persistent 64-level charging screen, and 66 64-level sample GIFs. |
+| `v1.0` (tag) | First public release tag of the pure-`RF_PHY` 64-level grayscale firmware (83 KB binary, 32-slot ALOHA Video Wall, sequential webcam auto-mapper, Koi Pond, Arc, and Opt Demo). |
 | `4bit-v1` (tag) | Working 4-bit checkpoint before the ~99 Hz split-MSB BCM and `G16BOOT!` changes. |
 | `b1144c` | Working 2-bit (4-level) grayscale branch (`GM4A`/`GM4F`), based on upstream `fabi160704/badgemagic-firmware`. |
 
@@ -390,10 +397,10 @@ Enter WCH ISP bootloader mode manually by **either**:
 
 ![Bootloader entry via C3](assets/burn-badge.svg)
 
-A single pixel near the center lights up when in ISP mode. Then run:
+A single pixel near the center lights up when in ISP mode. Make sure **[wchisp](https://github.com/ch32-rs/wchisp)** is installed, then run:
 
 ```bash
-# Using the prebuilt binary from this repo (no build needed):
+# Using the prebuilt binary from the repo (or download the zip from GitHub Releases):
 tools/flash.py prebuilt/badgemagic-ch582.bin
 
 # Or using a binary you built from source:
